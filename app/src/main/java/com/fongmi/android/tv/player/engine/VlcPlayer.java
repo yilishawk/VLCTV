@@ -488,13 +488,22 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         }
     }
 
-    /** True when the surface width is far below what the decoded video aspect requires. */
+    /**
+     * True when the surface/content width is far below its parent container width.
+     * Deliberately does NOT depend on videoSize: on some sources VLC reports 0x0
+     * and getCurrentVideoTrack() returns null, so videoSize stays UNKNOWN while
+     * the content frame still gets laid out 481px wide inside a 1080px view.
+     * A genuine portrait video (reported ratio < 1) is exempt.
+     */
     private boolean isAbnormalNarrow(int surfaceWidth, int surfaceHeight) {
-        if (videoSize.width <= 0 || videoSize.height <= 0 || surfaceHeight <= 0) return false;
-        float expected = (float) videoSize.width / videoSize.height;
-        float actual = (float) surfaceWidth / surfaceHeight;
-        // Allow generous tolerance; only catch gross shrink (e.g. 0.8 instead of 1.78).
-        return actual < expected * 0.7f;
+        if (surfaceHeight <= 0 || !(videoOutput instanceof View view)) return false;
+        android.view.ViewParent parent = view.getParent();
+        int containerWidth = 0;
+        if (parent instanceof android.view.ViewGroup group) containerWidth = group.getWidth();
+        if (containerWidth <= 0) return false;
+        // Portrait source: a narrow frame is correct, don't fight it.
+        if (videoSize.width > 0 && videoSize.height > 0 && videoSize.width < videoSize.height) return false;
+        return surfaceWidth < containerWidth * 0.7f;
     }
 
     /**
@@ -502,6 +511,8 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
      * setAspectRatio() in the fork ignores a value equal to its cached field, so
      * nudge it to a different value first to guarantee the requestLayout path runs.
      */
+    private long lastRestoreAspectMs;
+
     private void restoreContentAspect() {
         if (!(videoOutput instanceof View view)) return;
         androidx.media3.ui.AspectRatioFrameLayout frame = null;
@@ -514,14 +525,28 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
             cursor = cursor.getParent();
         }
         if (frame == null) return;
-        float ratio = (float) videoSize.width / videoSize.height;
+        // Throttle: setAspectRatio triggers requestLayout -> surface resize -> this
+        // callback again; without a guard that would loop.
+        long now = System.currentTimeMillis();
+        if (now - lastRestoreAspectMs < 500) return;
+        lastRestoreAspectMs = now;
+        float ratio = videoSize.width > 0 && videoSize.height > 0
+                ? (float) videoSize.width / videoSize.height : 0f;
+        if (ratio <= 0) {
+            // videoSize unknown on this source; fall back to the container ratio,
+            // which is the geometry the video is supposed to fill.
+            android.view.ViewGroup group = frame.getParent() instanceof android.view.ViewGroup g ? g : null;
+            if (group != null && group.getHeight() > 0 && group.getWidth() > 0) {
+                ratio = (float) group.getWidth() / group.getHeight();
+            }
+        }
         if (ratio <= 0) return;
         // Nudge off then back: setAspectRatio() in the fork ignores a value equal
         // to its cached field, so the first call guarantees the update path runs.
         frame.setAspectRatio(ratio + 0.01f);
         frame.setAspectRatio(ratio);
         frame.requestLayout();
-        Log.d(TAG, "restoreContentAspect ratio=" + ratio);
+        Log.d(TAG, "restoreContentAspect ratio=" + ratio + " videoSize=" + videoSize.width + "x" + videoSize.height);
     }
 
     private static int[] outputSize(Object output) {
