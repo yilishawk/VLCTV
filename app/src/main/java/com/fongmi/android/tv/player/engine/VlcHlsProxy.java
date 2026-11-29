@@ -56,6 +56,12 @@ public final class VlcHlsProxy extends NanoHTTPD {
     private static final long PRELOAD_WINDOW_MS = 5 * 60 * 1000L;   // 只预加载未来 5 分钟内的分片
     private static final int MAX_PRELOAD_PER_TICK = 40;             // 单次 tick 最多提交，防止雪崩
 
+    /** CODECS 的值内部含逗号（"avc1.64001f,mp4a.40.2"），不能用按逗号切分的通用 attr()。 */
+    private static final java.util.regex.Pattern HLS_CODECS =
+            java.util.regex.Pattern.compile("CODECS=\"([^\"]+)\"", java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.util.regex.Pattern HLS_RESOLUTION =
+            java.util.regex.Pattern.compile("RESOLUTION=(\\d{2,5})x(\\d{2,5})", java.util.regex.Pattern.CASE_INSENSITIVE);
+
     private final OkHttpClient client;
     private final Map<Integer, Session> sessions = new ConcurrentHashMap<>();
     private final Map<String, Target> targets = new ConcurrentHashMap<>();
@@ -70,6 +76,15 @@ public final class VlcHlsProxy extends NanoHTTPD {
     private volatile ExecutorService preloadExecutor;
     private final AtomicInteger preloadGeneration = new AtomicInteger();
     private volatile long lastPreloadAtMs;
+
+    /**
+     * 最近一次 proxy() 从 m3u8 里读到的媒体信息（CODECS=/RESOLUTION=）。
+     *
+     * <p>VLC 播放本地代理地址时，{@code onNewVideoLayout} 只给 0x0、{@code IMedia.Track}
+     * 也拿不到 codec，导致界面既没有分辨率、音频还显示 audio/x-unknown。m3u8 的
+     * STREAM-INF 里本来就写着这两样，这里顺手解析出来给 VlcPlayer 兜底，不再多发一次请求。
+     */
+    private volatile MediaInfo mediaInfo = MediaInfo.EMPTY;
 
     public VlcHlsProxy() {
         super("127.0.0.1", 0);
@@ -113,6 +128,11 @@ public final class VlcHlsProxy extends NanoHTTPD {
     /** 切源/暂停停止时作废所有在途预加载任务。 */
     public void cancelPreload() {
         preloadGeneration.incrementAndGet();
+    }
+
+    /** 最近一次 proxy() 解析到的 m3u8 媒体信息；没有解析到就返回 {@link MediaInfo#EMPTY}。 */
+    public MediaInfo lastMediaInfo() {
+        return mediaInfo;
     }
 
     private int currentSessionId() {
@@ -213,6 +233,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
      * 否则返回 null（调用方直接用原 URL）。master/fMP4/byterange 不在支持范围；探测/取 key 失败降级返回 null。
      */
     public synchronized String proxy(String url, Map<String, String> headers) {
+        mediaInfo = MediaInfo.EMPTY; // 先清空，避免上一路的 codec/分辨率串到这一路
         if (TextUtils.isEmpty(url)) return null;
         String lower = url.toLowerCase(Locale.US);
         if (!lower.contains(".m3u8")) return null;
@@ -225,25 +246,30 @@ public final class VlcHlsProxy extends NanoHTTPD {
             log("probe failed, fallback to origin: %s", err(e));
             return null;
         }
+        // 原始 URL 的文本：master 的 #EXT-X-MEDIA（音轨组）只在这一层能读到，
+        // 下面探测子流会把 fetched 覆盖掉，所以先留一份。
+        final String rootText = fetched.text;
         PlaylistKind kind = probe(fetched.text, fetched.finalUrl);
         String playUrl = fetched.finalUrl;
+        Variant selected = null;
         // master（多码率）：选带宽最高的子 m3u8 再探测，让普通 master HLS 也走代理预加载。
         // 最多解析 2 层，防嵌套 master 死循环。
         for (int depth = 0; kind == PlaylistKind.MASTER && depth < 2; depth++) {
-            String variant = selectVariant(fetched.text, fetched.finalUrl);
-            if (TextUtils.isEmpty(variant)) {
+            Variant variant = selectVariant(fetched.text, fetched.finalUrl);
+            if (variant == null || TextUtils.isEmpty(variant.url)) {
                 log("master has no variant, fallback url=%s", shortUrl(url));
                 return null;
             }
-            playUrl = variant;
+            selected = variant;
+            playUrl = variant.url;
             try {
-                fetched = fetchText(variant, safeHeaders);
+                fetched = fetchText(variant.url, safeHeaders);
             } catch (Throwable e) {
                 log("fetch variant failed, fallback: %s", err(e));
                 return null;
             }
             kind = probe(fetched.text, fetched.finalUrl);
-            log("master depth=%d variant=%s kind=%s", depth + 1, shortUrl(variant), kind);
+            log("master depth=%d variant=%s kind=%s", depth + 1, shortUrl(variant.url), kind);
         }
         if (kind == PlaylistKind.UNSUPPORTED || kind == PlaylistKind.MASTER) {
             log("fmp4/byterange/unresolved hls, fallback to origin url=%s", shortUrl(url));
@@ -277,13 +303,18 @@ public final class VlcHlsProxy extends NanoHTTPD {
         s.keyUri = keyUri;
         sessions.put(id, s);
         prune();
+        // 从 master 里解析出实际播放那一路的 RESOLUTION / CODECS，供 VlcPlayer 兜底。
+        MediaInfo info = parseMediaInfo(selected == null ? null : selected.attributes, rootText);
+        mediaInfo = info;
         String proxyUrl = baseUrl() + "/vlc/index.m3u8?s=" + id;
-        log("enabled session=%d kind=%s key=%s url=%s proxy=%s", id, kind, keyUri, shortUrl(playUrl), proxyUrl);
+        log("enabled session=%d kind=%s key=%s url=%s proxy=%s info=%s",
+                id, kind, keyUri, shortUrl(playUrl), proxyUrl, info);
         return proxyUrl;
     }
 
     public void clear() {
         cancelPreload();
+        mediaInfo = MediaInfo.EMPTY;
         sessions.clear();
         targets.clear();
         synchronized (cache) {
@@ -497,38 +528,102 @@ public final class VlcHlsProxy extends NanoHTTPD {
         return encrypted ? PlaylistKind.ENCRYPTED : PlaylistKind.PLAIN;
     }
 
-    /** 解析 master playlist：取带宽最高的子 m3u8（没有 BANDWIDTH 取第一个），返回绝对 URL。 */
-    private static String selectVariant(String text, String playlistUrl) {
-        String best = null;
+    /**
+     * 解析 master playlist：取带宽最高的子 m3u8（没有 BANDWIDTH 取第一个）。
+     * 同时带回那条 #EXT-X-STREAM-INF 的属性行，因为 RESOLUTION/CODECS 只写在那里。
+     */
+    private static Variant selectVariant(String text, String playlistUrl) {
+        Variant best = null;
         long bestBw = -1;
         boolean expectUri = false;
         long pendingBw = -1;
+        String pendingLine = null;
         for (String raw : text.split("\n")) {
             String line = raw.trim();
             String upper = line.toUpperCase(Locale.US);
             if (upper.startsWith("#EXT-X-STREAM-INF")) {
                 expectUri = true;
                 pendingBw = attrLong(line, "BANDWIDTH");
+                pendingLine = line;
                 continue;
             }
             if (line.isEmpty() || line.startsWith("#")) continue;
             if (expectUri) {
                 if (pendingBw > bestBw) {
                     bestBw = pendingBw;
-                    best = resolve(playlistUrl, line);
+                    best = new Variant(resolve(playlistUrl, line), pendingLine);
                 }
                 expectUri = false;
                 pendingBw = -1;
+                pendingLine = null;
             }
         }
         if (best == null && !TextUtils.isEmpty(text)) {
             // 兜底：master 无 STREAM-INF 配对时取第一个非注释行
             for (String raw : text.split("\n")) {
                 String line = raw.trim();
-                if (!line.isEmpty() && !line.startsWith("#")) return resolve(playlistUrl, line);
+                if (!line.isEmpty() && !line.startsWith("#")) return new Variant(resolve(playlistUrl, line), null);
             }
         }
         return best;
+    }
+
+    /**
+     * 从 m3u8 文本里读媒体信息：RESOLUTION 与 CODECS 来自实际播放那条 STREAM-INF；
+     * 音轨组（#EXT-X-MEDIA:TYPE=AUDIO）单独声明的 CODECS 只在没有时补位。
+     * 单层 media playlist 没有这些属性，返回 {@link MediaInfo#EMPTY}。
+     */
+    private static MediaInfo parseMediaInfo(String variantAttributes, String rootText) {
+        String videoCodec = null;
+        String audioCodec = null;
+        int width = 0;
+        int height = 0;
+        if (!TextUtils.isEmpty(variantAttributes)) {
+            java.util.regex.Matcher resolution = HLS_RESOLUTION.matcher(variantAttributes);
+            if (resolution.find()) {
+                width = parseInt(resolution.group(1), 0);
+                height = parseInt(resolution.group(2), 0);
+            }
+            java.util.regex.Matcher codecs = HLS_CODECS.matcher(variantAttributes);
+            if (codecs.find()) {
+                for (String codec : codecs.group(1).split(",")) {
+                    String value = codec.trim().toLowerCase(Locale.US);
+                    if (value.isEmpty()) continue;
+                    if (videoCodec == null && isVideoCodec(value)) videoCodec = value;
+                    else if (audioCodec == null && isAudioCodec(value)) audioCodec = value;
+                }
+            }
+        }
+        if (audioCodec == null && !TextUtils.isEmpty(rootText)) {
+            for (String raw : rootText.split("\n")) {
+                String line = raw.trim();
+                if (!line.toUpperCase(Locale.US).startsWith("#EXT-X-MEDIA")) continue;
+                java.util.regex.Matcher codecs = HLS_CODECS.matcher(line);
+                if (!codecs.find()) continue;
+                for (String codec : codecs.group(1).split(",")) {
+                    String value = codec.trim().toLowerCase(Locale.US);
+                    if (isAudioCodec(value)) {
+                        audioCodec = value;
+                        break;
+                    }
+                }
+                if (audioCodec != null) break;
+            }
+        }
+        if (videoCodec == null && audioCodec == null && width <= 0) return MediaInfo.EMPTY;
+        return new MediaInfo(videoCodec, audioCodec, width, height);
+    }
+
+    private static boolean isVideoCodec(String value) {
+        return value.startsWith("avc") || value.startsWith("hvc") || value.startsWith("hev")
+                || value.startsWith("dvh") || value.startsWith("av01") || value.startsWith("vp0")
+                || value.startsWith("mp4v");
+    }
+
+    private static boolean isAudioCodec(String value) {
+        return value.startsWith("mp4a") || value.startsWith("ac-3") || value.startsWith("ec-3")
+                || value.startsWith("opus") || value.startsWith("flac") || value.startsWith("vorbis")
+                || value.startsWith("dts") || value.startsWith("mp3") || value.startsWith("alac");
     }
 
     private static long attrLong(String line, String name) {
@@ -713,6 +808,50 @@ public final class VlcHlsProxy extends NanoHTTPD {
         Fetched(String text, String finalUrl) {
             this.text = text;
             this.finalUrl = finalUrl;
+        }
+    }
+
+    /** master playlist 里选中的子流：URL + 那条 #EXT-X-STREAM-INF 的属性行。 */
+    private static final class Variant {
+        final String url;
+        final String attributes;
+
+        Variant(String url, String attributes) {
+            this.url = url;
+            this.attributes = attributes;
+        }
+    }
+
+    /**
+     * m3u8 里能直接读到的媒体信息。VLC 播放本地代理地址时拿不到这些，需要由播放列表兜底。
+     * 字段全部为 null/0 时即 {@link #EMPTY}。
+     */
+    public static final class MediaInfo {
+        public static final MediaInfo EMPTY = new MediaInfo(null, null, 0, 0);
+
+        public final String videoCodec; // 如 avc1.64001f / hvc1.1.6.L120.90
+        public final String audioCodec; // 如 mp4a.40.2 / ec-3
+        public final int width;
+        public final int height;
+
+        MediaInfo(String videoCodec, String audioCodec, int width, int height) {
+            this.videoCodec = videoCodec;
+            this.audioCodec = audioCodec;
+            this.width = width;
+            this.height = height;
+        }
+
+        public boolean hasResolution() {
+            return width > 0 && height > 0;
+        }
+
+        public boolean isEmpty() {
+            return videoCodec == null && audioCodec == null && !hasResolution();
+        }
+
+        @Override
+        public String toString() {
+            return "video=" + videoCodec + " audio=" + audioCodec + " size=" + width + "x" + height;
         }
     }
 

@@ -48,8 +48,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Media3 {@link SimpleBasePlayer} adapter around LibVLC.
@@ -62,8 +60,6 @@ import java.util.regex.Pattern;
 class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, IVLCVout.OnNewVideoLayoutListener {
 
     private static final String TAG = "VlcPlayer";
-
-    private static final Pattern HLS_CODECS = Pattern.compile("CODECS=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
 
     private static final AtomicBoolean NATIVE_LOG_CAPTURED = new AtomicBoolean(false);
 
@@ -333,17 +329,23 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         if (hls || single) {
             Map<String, String> headers = com.fongmi.android.tv.player.exo.ExoUtil.extractHeaders(mediaItem);
             new Thread(() -> {
-                // Parse HLS CODECS= metadata on an OkHttp thread only. Do NOT call
+                // Probe through the proxies only. VlcHlsProxy already downloads the m3u8,
+                // so it reads CODECS=/RESOLUTION= out of that same response - the old code
+                // issued a second OkHttp request just to parse CODECS=. Do NOT call
                 // Media.parse() here: concurrent libvlc parse stalls nativeStop() on the
                 // main thread when the user switches episode (observed ANR at 10:58).
-                VlcTrackCatalog playlistCatalog = hls
-                        ? parsePlaylistCodecs(com.github.catvod.net.OkHttp.string(url, headers, 5000))
-                        : new VlcTrackCatalog();
                 String playable = hls ? hlsProxy.proxy(url, headers) : fileProxy.proxy(url, headers);
+                VlcHlsProxy.MediaInfo info = hls ? hlsProxy.lastMediaInfo() : VlcHlsProxy.MediaInfo.EMPTY;
+                VlcTrackCatalog playlistCatalog = catalogFromMediaInfo(info);
                 final String resolved = playable == null ? url : playable;
                 new android.os.Handler(Looper.getMainLooper()).post(() -> {
                     if (generation != openGeneration) return; // 已被后续切源取代，丢弃
                     trackCatalog = playlistCatalog;
+                    // Playing the local proxy URL makes VLC report video=0x0 visible=0x0
+                    // (see the "layout cb" log), so the resolution never reaches the UI.
+                    // Fall back to the playlist's RESOLUTION= for both the size label and
+                    // the content-frame aspect ratio.
+                    applyPlaylistVideoSize(info.width, info.height);
                     openUrl(resolved);
                 });
             }, "vlc-source-resolve").start();
@@ -461,6 +463,23 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
                 if (videoOutput != null) applyWindowSize();
             }, 150);
         }
+    }
+
+    /**
+     * Publish the resolution declared by the m3u8 STREAM-INF line.
+     *
+     * <p>When VLC plays the local proxy URL it reports {@code video=0x0 visible=0x0}, so
+     * the app never learns the real size: the resolution label stays empty and
+     * PlayerView falls back to the container ratio. The playlist already knows it.
+     * A real VLC report still wins later via {@link #publishVideoSize}.
+     */
+    private void applyPlaylistVideoSize(int width, int height) {
+        if (width <= 0 || height <= 0) return;
+        VideoSize size = new VideoSize(width, height);
+        if (size.equals(publishedVideoSize)) return;
+        publishedVideoSize = size;
+        Log.d(TAG, "playlistVideoSize " + width + "x" + height);
+        invalidateState();
     }
 
     /**
@@ -615,12 +634,15 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
      */
     private void refreshTracks() {
         try {
-            VlcTrackCatalog catalog = collectVlcTrackInfo();
-            catalog.merge(trackCatalog);
+            // Native info and playlist-declared info stay separate: VLC does list the
+            // tracks of a local proxy URL but reports an empty codec for them, so the
+            // playlist entry is used as a per-track fallback instead of being merged
+            // into (and hidden behind) the native one.
+            VlcTrackCatalog nativeCatalog = collectVlcTrackInfo();
             List<Tracks.Group> groups = new ArrayList<>();
-            appendTracks(groups, C.TRACK_TYPE_VIDEO, vlc.getVideoTracks(), vlc.getVideoTrack(), catalog);
-            appendTracks(groups, C.TRACK_TYPE_AUDIO, vlc.getAudioTracks(), vlc.getAudioTrack(), catalog);
-            appendTracks(groups, C.TRACK_TYPE_TEXT, vlc.getSpuTracks(), vlc.getSpuTrack(), catalog);
+            appendTracks(groups, C.TRACK_TYPE_VIDEO, vlc.getVideoTracks(), vlc.getVideoTrack(), nativeCatalog);
+            appendTracks(groups, C.TRACK_TYPE_AUDIO, vlc.getAudioTracks(), vlc.getAudioTrack(), nativeCatalog);
+            appendTracks(groups, C.TRACK_TYPE_TEXT, vlc.getSpuTracks(), vlc.getSpuTrack(), nativeCatalog);
             currentTracks = groups.isEmpty() ? Tracks.EMPTY : new Tracks(groups);
         } catch (Throwable error) {
             currentTracks = Tracks.EMPTY;
@@ -657,29 +679,23 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         return catalog;
     }
 
-    /** Read CODECS= from HLS master/media playlists without touching libvlc. */
-    private static VlcTrackCatalog parsePlaylistCodecs(String text) {
+    /**
+     * Turn the m3u8 codec strings (avc1.64001f, mp4a.40.2, ...) into a media3 track catalog.
+     * VLC cannot report these for the local proxy URL, so the playlist is the only source.
+     */
+    private static VlcTrackCatalog catalogFromMediaInfo(VlcHlsProxy.MediaInfo info) {
         VlcTrackCatalog catalog = new VlcTrackCatalog();
-        if (TextUtils.isEmpty(text)) return catalog;
-        boolean hasVideo = false;
-        boolean hasAudio = false;
-        for (String line : text.split("\\r?\\n")) {
-            String upper = line.toUpperCase(Locale.US);
-            if (!upper.startsWith("#EXT-X-STREAM-INF") && !upper.startsWith("#EXT-X-MEDIA")) continue;
-            Matcher matcher = HLS_CODECS.matcher(line);
-            if (!matcher.find()) continue;
-            for (String codec : matcher.group(1).split(",")) {
-                String mime = hlsCodecMime(codec);
-                if (TextUtils.isEmpty(mime)) continue;
-                int type = mime.startsWith("video/") ? C.TRACK_TYPE_VIDEO : mime.startsWith("audio/") ? C.TRACK_TYPE_AUDIO : C.TRACK_TYPE_UNKNOWN;
-                if (type == C.TRACK_TYPE_VIDEO && hasVideo) continue;
-                if (type == C.TRACK_TYPE_AUDIO && hasAudio) continue;
-                if (type == C.TRACK_TYPE_VIDEO) hasVideo = true;
-                if (type == C.TRACK_TYPE_AUDIO) hasAudio = true;
-                catalog.byType.computeIfAbsent(type, ignored -> new ArrayList<>()).add(new VlcTrackInfo(codec, codec, 0, null));
-            }
-        }
+        if (info == null || info.isEmpty()) return catalog;
+        appendPlaylistTrack(catalog, C.TRACK_TYPE_VIDEO, info.videoCodec);
+        appendPlaylistTrack(catalog, C.TRACK_TYPE_AUDIO, info.audioCodec);
         return catalog;
+    }
+
+    private static void appendPlaylistTrack(VlcTrackCatalog catalog, int type, String codec) {
+        if (TextUtils.isEmpty(codec)) return;
+        if (TextUtils.isEmpty(hlsCodecMime(codec))) return;
+        catalog.byType.computeIfAbsent(type, ignored -> new ArrayList<>())
+                .add(new VlcTrackInfo(codec, codec, 0, null));
     }
 
     private static String hlsCodecMime(String codec) {
@@ -704,14 +720,20 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
 
     private void appendTracks(List<Tracks.Group> groups, int type,
                               MediaPlayer.TrackDescription[] tracks, int selectedId,
-                              VlcTrackCatalog catalog) {
+                              VlcTrackCatalog nativeCatalog) {
         if (tracks == null) return;
-        List<VlcTrackInfo> ordered = catalog.byType.get(type);
+        List<VlcTrackInfo> nativeOrdered = nativeCatalog.byType.get(type);
+        List<VlcTrackInfo> declaredOrdered = trackCatalog.byType.get(type);
         int ordinal = 0;
         for (MediaPlayer.TrackDescription track : tracks) {
-            VlcTrackInfo info = catalog.byId.get(trackKey(type, track.id));
-            if (info == null && ordered != null && track.id >= 0 && ordinal < ordered.size()) {
-                info = ordered.get(ordinal);
+            VlcTrackInfo info = nativeCatalog.byId.get(trackKey(type, track.id));
+            if (info == null && track.id >= 0) info = pick(nativeOrdered, ordinal);
+            // Playing the local proxy URL leaves the native codec empty, which used to
+            // surface as audio/x-unknown in the capability dialog. Fall back to the
+            // codec string the m3u8 declared for this stream.
+            if (track.id >= 0 && mimeForCodec(type, info) == null) {
+                VlcTrackInfo declared = pick(declaredOrdered, ordinal);
+                if (declared != null) info = declared;
             }
             if (track.id >= 0) ordinal++;
             Format.Builder builder = new Format.Builder()
@@ -725,12 +747,20 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
                 builder.setSampleMimeType(mime);
                 String codecs = info == null ? null : info.codecLabel();
                 if (!TextUtils.isEmpty(codecs)) builder.setCodecs(codecs);
+                // Keep this: it is the only way to tell whether VLC reported a codec for
+                // the local proxy URL or whether the playlist fallback had to fill it in.
+                Log.d(TAG, "track " + type + ":" + track.id + " name=" + track.name
+                        + " mime=" + mime + " info=" + (info == null ? "null" : info.searchText().trim()));
             }
             Format format = builder.build();
             TrackGroup group = new TrackGroup("vlc:" + type + ":" + track.id, format);
             boolean selected = track.id == selectedId;
             groups.add(new Tracks.Group(group, false, new int[]{C.FORMAT_HANDLED}, new boolean[]{selected}));
         }
+    }
+
+    private static VlcTrackInfo pick(List<VlcTrackInfo> list, int index) {
+        return list != null && index >= 0 && index < list.size() ? list.get(index) : null;
     }
 
     private static int media3TrackType(int vlcType) {
@@ -807,20 +837,6 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
     private static final class VlcTrackCatalog {
         final Map<String, VlcTrackInfo> byId = new HashMap<>();
         final Map<Integer, List<VlcTrackInfo>> byType = new HashMap<>();
-
-        void merge(VlcTrackCatalog other) {
-            if (other == null) return;
-            for (Map.Entry<String, VlcTrackInfo> entry : other.byId.entrySet()) {
-                byId.putIfAbsent(entry.getKey(), entry.getValue());
-            }
-            for (Map.Entry<Integer, List<VlcTrackInfo>> entry : other.byType.entrySet()) {
-                List<VlcTrackInfo> tracks = byType.computeIfAbsent(entry.getKey(), ignored -> new ArrayList<>());
-                if (tracks.size() < entry.getValue().size()) {
-                    tracks.clear();
-                    tracks.addAll(entry.getValue());
-                }
-            }
-        }
     }
 
     private static final class VlcTrackInfo {
