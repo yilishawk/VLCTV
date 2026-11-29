@@ -86,6 +86,10 @@ public final class VlcHlsProxy extends NanoHTTPD {
      */
     private volatile MediaInfo mediaInfo = MediaInfo.EMPTY;
 
+    /** 从实际分片的 PMT 里读到的音频编码（m3u8 没写 CODECS= 时的唯一来源）。 */
+    private volatile String sniffedAudioCodec;
+    private volatile Runnable audioCodecListener;
+
     public VlcHlsProxy() {
         super("127.0.0.1", 0);
         client = BundledCaTrust.apply(new OkHttpClient.Builder()
@@ -133,6 +137,34 @@ public final class VlcHlsProxy extends NanoHTTPD {
     /** 最近一次 proxy() 解析到的 m3u8 媒体信息；没有解析到就返回 {@link MediaInfo#EMPTY}。 */
     public MediaInfo lastMediaInfo() {
         return mediaInfo;
+    }
+
+    /**
+     * 从实际播放的分片里解析出的音频编码，如 mp4a.40.2 / ac-3；还没解析到返回 null。
+     * 见 {@link VlcTsProbe}：libvlc 对本地代理地址不报音频 codec，m3u8 又常常不写 CODECS=。
+     */
+    public String sniffedAudioCodec() {
+        return sniffedAudioCodec;
+    }
+
+    /** 音频编码解析出来时回调（在 HTTP 线程调用，调用方自己切主线程）。 */
+    public void setAudioCodecListener(Runnable listener) {
+        this.audioCodecListener = listener;
+    }
+
+    private void sniffAudioCodec(byte[] ts) {
+        if (sniffedAudioCodec != null || ts == null) return;
+        String codec = VlcTsProbe.audioCodec(ts);
+        if (codec == null) return;
+        sniffedAudioCodec = codec;
+        log("sniffed audio codec=%s", codec);
+        Runnable listener = audioCodecListener;
+        if (listener != null) {
+            try {
+                listener.run();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private int currentSessionId() {
@@ -234,6 +266,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
      */
     public synchronized String proxy(String url, Map<String, String> headers) {
         mediaInfo = MediaInfo.EMPTY; // 先清空，避免上一路的 codec/分辨率串到这一路
+        sniffedAudioCodec = null;
         if (TextUtils.isEmpty(url)) return null;
         String lower = url.toLowerCase(Locale.US);
         if (!lower.contains(".m3u8")) return null;
@@ -315,6 +348,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
     public void clear() {
         cancelPreload();
         mediaInfo = MediaInfo.EMPTY;
+        sniffedAudioCodec = null;
         sessions.clear();
         targets.clear();
         synchronized (cache) {
@@ -406,6 +440,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
         // 预加载命中：直接返回内存缓存的明文 TS，不再走网络
         byte[] cached = getCache(target.url);
         if (cached != null) {
+            sniffAudioCodec(cached);
             return noCache(newFixedLengthResponse(Status.OK, MIME_TS, new ByteArrayInputStream(cached), cached.length));
         }
         byte[] body;
@@ -428,6 +463,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
         }
         // 顺手把这次实际播放的分片也放进缓存
         putCache(target.url, plain);
+        sniffAudioCodec(plain);
         return noCache(newFixedLengthResponse(Status.OK, MIME_TS, new ByteArrayInputStream(plain), plain.length));
     }
 

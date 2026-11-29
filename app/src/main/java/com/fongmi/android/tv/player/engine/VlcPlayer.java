@@ -132,6 +132,12 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         vlc = new MediaPlayer(libVLC);
         vlc.setEventListener(this);
         hlsProxy = new VlcHlsProxy();
+        // The audio codec of a proxied stream is only known once the first segment has
+        // been parsed (PMT sniff). Refresh the track list then, but never before
+        // playback is ready - the track arrays are empty and would blank the dialog.
+        hlsProxy.setAudioCodecListener(() -> new android.os.Handler(Looper.getMainLooper()).post(() -> {
+            if (prepared) refreshTracks();
+        }));
         fileProxy = new VlcFileProxy();
     }
 
@@ -712,6 +718,7 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         if (containsAny(value, "ec-3", "eac3", "e-ac3")) return MimeTypes.AUDIO_E_AC3;
         if (containsAny(value, "ac-3", "ac3")) return MimeTypes.AUDIO_AC3;
         if (containsAny(value, "dts")) return MimeTypes.AUDIO_DTS;
+        if (containsAny(value, "mp3", "mpga")) return "audio/mpeg";
         if (containsAny(value, "opus")) return MimeTypes.AUDIO_OPUS;
         if (containsAny(value, "vorbis")) return MimeTypes.AUDIO_VORBIS;
         if (containsAny(value, "flac")) return MimeTypes.AUDIO_FLAC;
@@ -734,6 +741,12 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
             if (track.id >= 0 && mimeForCodec(type, info) == null) {
                 VlcTrackInfo declared = pick(declaredOrdered, ordinal);
                 if (declared != null) info = declared;
+            }
+            // Neither the m3u8 (no CODECS=) nor libvlc (empty audio track) knows the
+            // audio codec; the PMT of the segments being played does.
+            if (track.id >= 0 && type == C.TRACK_TYPE_AUDIO && mimeForCodec(type, info) == null) {
+                String sniffed = hlsProxy.sniffedAudioCodec();
+                if (!TextUtils.isEmpty(sniffed)) info = new VlcTrackInfo(sniffed, sniffed, 0, null);
             }
             if (track.id >= 0) ordinal++;
             Format.Builder builder = new Format.Builder()
