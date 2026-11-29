@@ -486,6 +486,11 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         publishedVideoSize = size;
         Log.d(TAG, "playlistVideoSize " + width + "x" + height);
         invalidateState();
+        // The output is attached asynchronously after this point; re-check the frame
+        // geometry once it exists instead of waiting for a layout event.
+        new android.os.Handler(Looper.getMainLooper()).postDelayed(() -> {
+            if (videoOutput != null) applyWindowSize();
+        }, 300);
     }
 
     /**
@@ -504,6 +509,11 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         if (videoOutput == null) return;
         int[] size = outputSize(videoOutput);
         if (size == null || size[0] <= 0 || size[1] <= 0) return;
+        // Take the content-frame geometry over from the fork in FIT mode. Its cached
+        // oriAspectRatio can be stuck at a stale value (seen: 0.75, i.e. a 453x605
+        // frame centred in a 1080x605 view) and setAspectRatio() refuses to repair it
+        // because the incoming ratio equals the field it compares against.
+        if (enforceContentSize()) return; // a relayout is pending; this runs again
         if (isAbnormalNarrow(size[0], size[1])) {
             Log.d(TAG, "applyWindowSize skip abnormal narrow " + size[0] + "x" + size[1]
                     + " videoSize=" + publishedVideoSize.width + "x" + publishedVideoSize.height);
@@ -516,6 +526,67 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         } catch (Throwable error) {
             Log.w(TAG, "setWindowSize failed", error);
         }
+    }
+
+    private long lastEnforceMs;
+
+    /**
+     * Lay the content frame out to the video aspect ourselves, the way ExoPlayer's
+     * renderer drives PlayerView: the frame gets exactly the size implied by
+     * VideoSize, so the SurfaceView - and therefore VLC's window - always matches the
+     * picture. Explicit layout params are used instead of {@code setAspectRatio()}
+     * because they decide the measure specs: onMeasure() then computes
+     * viewAspect == videoAspect and returns without touching its cached fields, so a
+     * polluted oriAspectRatio can no longer affect the result.
+     *
+     * <p>Only FIT ("原始") is taken over; 4:3 / 16:9 / fill / crop are the user's
+     * explicit choice and the fork already lays those out.
+     *
+     * @return true when a relayout was requested (the caller should stop here)
+     */
+    private boolean enforceContentSize() {
+        if (!(videoOutput instanceof View view)) return false;
+        androidx.media3.ui.AspectRatioFrameLayout frame = findContentFrame(view);
+        if (frame == null) return false;
+        if (frame.getResizeMode() != androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT) return false;
+        int videoWidth = publishedVideoSize.width;
+        int videoHeight = publishedVideoSize.height;
+        if (videoWidth <= 0 || videoHeight <= 0) return false; // nothing to enforce against
+        android.view.ViewParent parent = frame.getParent();
+        if (!(parent instanceof View container)) return false;
+        int containerWidth = container.getWidth();
+        int containerHeight = container.getHeight();
+        if (containerWidth <= 0 || containerHeight <= 0) return false;
+        float ratio = (float) videoWidth / videoHeight;
+        int width = Math.min(containerWidth, Math.round(containerHeight * ratio));
+        int height = Math.round(width / ratio);
+        if (width <= 0 || height <= 0) return false;
+        android.view.ViewGroup.LayoutParams params = frame.getLayoutParams();
+        if (params == null) return false;
+        boolean layoutMatches = params.width == width && params.height == height;
+        boolean sizeMatches = frame.getWidth() == width && frame.getHeight() == height;
+        if (layoutMatches && sizeMatches) return false;
+        // Guard against a fight with PlayerView re-applying match_parent on attach:
+        // never request more than one relayout per 200ms.
+        long now = System.currentTimeMillis();
+        if (now - lastEnforceMs < 200) return false;
+        lastEnforceMs = now;
+        if (!layoutMatches) {
+            params.width = width;
+            params.height = height;
+            frame.setLayoutParams(params);
+            Log.d(TAG, "enforceContentSize " + width + "x" + height + " ratio=" + ratio
+                    + " videoSize=" + videoWidth + "x" + videoHeight);
+            return true;
+        }
+        // Layout params are right but the frame was still measured with the fork's
+        // stale cached ratio: nudge the aspect so its "equal value" check passes.
+        frame.setAspectRatio(ratio + 0.01f);
+        frame.setAspectRatio(ratio);
+        frame.requestLayout();
+        Log.d(TAG, "enforceContentSize nudge " + frame.getWidth() + "x" + frame.getHeight()
+                + " -> " + width + "x" + height + " ratio=" + ratio);
+        return true;
     }
 
     /**
