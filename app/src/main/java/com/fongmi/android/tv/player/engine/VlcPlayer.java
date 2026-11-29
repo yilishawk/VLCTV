@@ -100,6 +100,10 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
     private Tracks currentTracks = Tracks.EMPTY;
     private VlcTrackCatalog trackCatalog = new VlcTrackCatalog();
     private VideoSize videoSize = VideoSize.UNKNOWN;
+    // media3/PlayerView must never see 0x0: a transient UNKNOWN makes PlayerView
+    // reset the content-frame aspect ratio and the picture jumps between sizes.
+    // Keep the last known good size published until a real one arrives.
+    private VideoSize publishedVideoSize = VideoSize.UNKNOWN;
     private int playbackState = Player.STATE_IDLE;
     private boolean playWhenReady = true;
     private boolean loading;
@@ -253,7 +257,7 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
                 .setPlayerError(playerError)
                 .setRepeatMode(repeatOne ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF)
                 .setPlaybackParameters(playbackParameters)
-                .setVideoSize(videoSize)
+                .setVideoSize(publishedVideoSize)
                 .setNewlyRenderedFirstFrame(firstFrame)
                 .setVolume(volume)
                 .setPlaylist(mediaItem == null ? ImmutableList.of() : ImmutableList.of(mediaItemData()))
@@ -447,6 +451,7 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         VideoSize size = new VideoSize(pixelWidth, h);
         if (!size.equals(videoSize)) {
             videoSize = size;
+            publishedVideoSize = size;
             Log.d(TAG, "publishVideoSize " + pixelWidth + "x" + h + " sar=" + sarNum + "/" + sarDen);
             invalidateState();
             // The surface is attached asynchronously; re-check its layout after the
@@ -476,7 +481,7 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         if (size == null || size[0] <= 0 || size[1] <= 0) return;
         if (isAbnormalNarrow(size[0], size[1])) {
             Log.d(TAG, "applyWindowSize skip abnormal narrow " + size[0] + "x" + size[1]
-                    + " videoSize=" + videoSize.width + "x" + videoSize.height);
+                    + " videoSize=" + publishedVideoSize.width + "x" + publishedVideoSize.height);
             restoreContentAspect();
             return;
         }
@@ -514,7 +519,8 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         }
         if (containerWidth <= 0) return false;
         // Portrait source: a narrow frame is correct, don't fight it.
-        if (videoSize.width > 0 && videoSize.height > 0 && videoSize.width < videoSize.height) return false;
+        if (publishedVideoSize.width > 0 && publishedVideoSize.height > 0
+                && publishedVideoSize.width < publishedVideoSize.height) return false;
         return surfaceWidth < containerWidth * 0.7f;
     }
 
@@ -543,8 +549,8 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         long now = System.currentTimeMillis();
         if (now - lastRestoreAspectMs < 500) return;
         lastRestoreAspectMs = now;
-        float ratio = videoSize.width > 0 && videoSize.height > 0
-                ? (float) videoSize.width / videoSize.height : 0f;
+        float ratio = publishedVideoSize.width > 0 && publishedVideoSize.height > 0
+                ? (float) publishedVideoSize.width / publishedVideoSize.height : 0f;
         if (ratio <= 0) {
             // videoSize unknown on this source; fall back to the container ratio,
             // which is the geometry the video is supposed to fill.
