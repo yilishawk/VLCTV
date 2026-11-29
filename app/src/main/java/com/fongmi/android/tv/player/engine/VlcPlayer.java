@@ -410,6 +410,10 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
                 return;
             }
             if (videoOutput instanceof View view) view.addOnLayoutChangeListener(layoutListener);
+            // attachViews() resets the vout's window size, so the cached one must not
+            // stop the next applyWindowSize() from pushing it again.
+            lastWindowWidth = -1;
+            lastWindowHeight = -1;
             vout.attachViews(this);
             Log.d(TAG, "attachOutput " + describeOutput(videoOutput));
         } catch (Throwable error) {
@@ -496,183 +500,38 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
     /**
      * Tell VLC the real pixel size of the current output surface.
      *
-     * <p>The media3-ui fork's AspectRatioFrameLayout can cache a stale or wrong
-     * oriAspectRatio (its setAspectRatio() skips updates when the transient
-     * resize-mode value happens to equal the incoming ratio). When that happens
-     * the content frame - and hence the SurfaceView - gets laid out much narrower
-     * than the view, VLC renders into that narrow window and the picture appears
-     * shrunk in the middle with black bars. Guard against it: if the surface is
-     * far narrower than the aspect ratio implied by the real video size, re-push
-     * the correct ratio into the content frame and skip feeding VLC the bad size.
+     * <p>This must ALWAYS be the surface's actual size. VLC fits the picture into the
+     * window it is given, so a window larger than the surface makes it draw outside the
+     * surface and the excess is cut off - that was the "picture is cropped and centred"
+     * symptom: the content frame measured 453x605 inside a 1080x605 view, but the window
+     * stayed at 1080x605, so VLC laid the 16:9 picture out at 1075x605 on a 453-wide
+     * surface and the right 60% of every frame was lost. The earlier "skip abnormal
+     * narrow" guard was the direct cause: it refused to shrink the window and kept the
+     * stale large one.
+     *
+     * <p>Correctness now comes from the window never disagreeing with the surface, so
+     * whatever the frame measures, the picture is complete (letterboxed at worst). The
+     * frame itself is the whole view because FIT is mapped to FILL for VLC in
+     * PlaybackActivity, so in practice the window is the full view.
      */
     private void applyWindowSize() {
         if (videoOutput == null) return;
         int[] size = outputSize(videoOutput);
         if (size == null || size[0] <= 0 || size[1] <= 0) return;
-        // Take the content-frame geometry over from the fork in FIT mode. Its cached
-        // oriAspectRatio can be stuck at a stale value (seen: 0.75, i.e. a 453x605
-        // frame centred in a 1080x605 view) and setAspectRatio() refuses to repair it
-        // because the incoming ratio equals the field it compares against.
-        if (enforceContentSize()) return; // a relayout is pending; this runs again
-        if (isAbnormalNarrow(size[0], size[1])) {
-            Log.d(TAG, "applyWindowSize skip abnormal narrow " + size[0] + "x" + size[1]
-                    + " videoSize=" + publishedVideoSize.width + "x" + publishedVideoSize.height);
-            restoreContentAspect();
-            return;
-        }
+        if (size[0] == lastWindowWidth && size[1] == lastWindowHeight) return;
         try {
             vlc.getVLCVout().setWindowSize(size[0], size[1]);
-            Log.d(TAG, "setWindowSize " + size[0] + "x" + size[1]);
+            lastWindowWidth = size[0];
+            lastWindowHeight = size[1];
+            Log.d(TAG, "setWindowSize " + size[0] + "x" + size[1]
+                    + " videoSize=" + publishedVideoSize.width + "x" + publishedVideoSize.height);
         } catch (Throwable error) {
             Log.w(TAG, "setWindowSize failed", error);
         }
     }
 
-    private long lastEnforceMs;
-
-    /**
-     * Lay the content frame out to the video aspect ourselves, the way ExoPlayer's
-     * renderer drives PlayerView: the frame gets exactly the size implied by
-     * VideoSize, so the SurfaceView - and therefore VLC's window - always matches the
-     * picture. Explicit layout params are used instead of {@code setAspectRatio()}
-     * because they decide the measure specs: onMeasure() then computes
-     * viewAspect == videoAspect and returns without touching its cached fields, so a
-     * polluted oriAspectRatio can no longer affect the result.
-     *
-     * <p>Only FIT ("原始") is taken over; 4:3 / 16:9 / fill / crop are the user's
-     * explicit choice and the fork already lays those out.
-     *
-     * @return true when a relayout was requested (the caller should stop here)
-     */
-    private boolean enforceContentSize() {
-        if (!(videoOutput instanceof View view)) return false;
-        androidx.media3.ui.AspectRatioFrameLayout frame = findContentFrame(view);
-        if (frame == null) return false;
-        if (frame.getResizeMode() != androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT) return false;
-        int videoWidth = publishedVideoSize.width;
-        int videoHeight = publishedVideoSize.height;
-        if (videoWidth <= 0 || videoHeight <= 0) return false; // nothing to enforce against
-        android.view.ViewParent parent = frame.getParent();
-        if (!(parent instanceof View container)) return false;
-        int containerWidth = container.getWidth();
-        int containerHeight = container.getHeight();
-        if (containerWidth <= 0 || containerHeight <= 0) return false;
-        float ratio = (float) videoWidth / videoHeight;
-        int width;
-        int height;
-        // A 16:9 video in a 1080x605 view differs by 0.4%; snapping to the container
-        // avoids a 2px sliver of black on each side. Anything further off (e.g. a
-        // 2.35:1 source) is letterboxed as usual.
-        if (Math.abs(((float) containerWidth / containerHeight) / ratio - 1f) <= 0.01f) {
-            width = containerWidth;
-            height = containerHeight;
-        } else {
-            width = Math.min(containerWidth, Math.round(containerHeight * ratio));
-            height = Math.round(width / ratio);
-        }
-        if (width <= 0 || height <= 0) return false;
-        android.view.ViewGroup.LayoutParams params = frame.getLayoutParams();
-        if (params == null) return false;
-        boolean layoutMatches = params.width == width && params.height == height;
-        boolean sizeMatches = frame.getWidth() == width && frame.getHeight() == height;
-        if (layoutMatches && sizeMatches) return false;
-        // Guard against a fight with PlayerView re-applying match_parent on attach:
-        // never request more than one relayout per 200ms.
-        long now = System.currentTimeMillis();
-        if (now - lastEnforceMs < 200) return false;
-        lastEnforceMs = now;
-        if (!layoutMatches) {
-            params.width = width;
-            params.height = height;
-            frame.setLayoutParams(params);
-            Log.d(TAG, "enforceContentSize " + width + "x" + height + " ratio=" + ratio
-                    + " videoSize=" + videoWidth + "x" + videoHeight);
-            return true;
-        }
-        // Layout params are right but the frame was still measured with the fork's
-        // stale cached ratio: nudge the aspect so its "equal value" check passes.
-        frame.setAspectRatio(ratio + 0.01f);
-        frame.setAspectRatio(ratio);
-        frame.requestLayout();
-        Log.d(TAG, "enforceContentSize nudge " + frame.getWidth() + "x" + frame.getHeight()
-                + " -> " + width + "x" + height + " ratio=" + ratio);
-        return true;
-    }
-
-    /**
-     * True when the surface/content width is far below its parent container width.
-     * Deliberately does NOT depend on videoSize: on some sources VLC reports 0x0
-     * and getCurrentVideoTrack() returns null, so videoSize stays UNKNOWN while
-     * the content frame still gets laid out 481px wide inside a 1080px view.
-     * A genuine portrait video (reported ratio < 1) is exempt.
-     */
-    private boolean isAbnormalNarrow(int surfaceWidth, int surfaceHeight) {
-        if (surfaceHeight <= 0 || !(videoOutput instanceof View view)) return false;
-        // Only auto-correct FIT ("原始"). The user may deliberately pick 4:3 / 16:9 /
-        // fill / crop, which legitimately change the frame size - don't fight those.
-        androidx.media3.ui.AspectRatioFrameLayout frame = findContentFrame(view);
-        if (frame == null || frame.getResizeMode() != androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT) return false;
-        // Use the widest ancestor (the PlayerView, ~1080) as reference - NOT the
-        // direct parent, which is the content frame itself and may already be
-        // shrunk to 453. Comparing against that gives 453 < 453*0.7 = false.
-        int containerWidth = 0;
-        android.view.ViewParent cursor = view.getParent();
-        while (cursor != null) {
-            if (cursor instanceof android.view.ViewGroup group && group.getWidth() > containerWidth) {
-                containerWidth = group.getWidth();
-            }
-            cursor = cursor.getParent();
-        }
-        if (containerWidth <= 0) return false;
-        // Portrait source: a narrow frame is correct, don't fight it.
-        if (publishedVideoSize.width > 0 && publishedVideoSize.height > 0
-                && publishedVideoSize.width < publishedVideoSize.height) return false;
-        return surfaceWidth < containerWidth * 0.7f;
-    }
-
-    private static androidx.media3.ui.AspectRatioFrameLayout findContentFrame(View view) {
-        android.view.ViewParent cursor = view.getParent();
-        while (cursor != null) {
-            if (cursor instanceof androidx.media3.ui.AspectRatioFrameLayout found) return found;
-            cursor = cursor.getParent();
-        }
-        return null;
-    }
-
-    /**
-     * Force the media3-ui content frame back to the decoded video aspect ratio.
-     * setAspectRatio() in the fork ignores a value equal to its cached field, so
-     * nudge it to a different value first to guarantee the requestLayout path runs.
-     */
-    private long lastRestoreAspectMs;
-
-    private void restoreContentAspect() {
-        if (!(videoOutput instanceof View view)) return;
-        androidx.media3.ui.AspectRatioFrameLayout frame = findContentFrame(view);
-        if (frame == null) return;
-        // Throttle: setAspectRatio triggers requestLayout -> surface resize -> this
-        // callback again; without a guard that would loop.
-        long now = System.currentTimeMillis();
-        if (now - lastRestoreAspectMs < 500) return;
-        lastRestoreAspectMs = now;
-        float ratio = publishedVideoSize.width > 0 && publishedVideoSize.height > 0
-                ? (float) publishedVideoSize.width / publishedVideoSize.height : 0f;
-        if (ratio <= 0) {
-            // videoSize unknown on this source; fall back to the container ratio,
-            // which is the geometry the video is supposed to fill.
-            android.view.ViewGroup group = frame.getParent() instanceof android.view.ViewGroup g ? g : null;
-            if (group != null && group.getHeight() > 0 && group.getWidth() > 0) {
-                ratio = (float) group.getWidth() / group.getHeight();
-            }
-        }
-        if (ratio <= 0) return;
-        // Nudge off then back: setAspectRatio() in the fork ignores a value equal
-        // to its cached field, so the first call guarantees the update path runs.
-        frame.setAspectRatio(ratio + 0.01f);
-        frame.setAspectRatio(ratio);
-        frame.requestLayout();
-        Log.d(TAG, "restoreContentAspect ratio=" + ratio + " videoSize=" + videoSize.width + "x" + videoSize.height);
-    }
+    private int lastWindowWidth = -1;
+    private int lastWindowHeight = -1;
 
     private static int[] outputSize(Object output) {
         if (output instanceof SurfaceView surfaceView)

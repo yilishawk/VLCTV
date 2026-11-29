@@ -229,10 +229,23 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         logSurfaceState("applyResizeMode after mode=" + resizeMode + " effective=" + effectiveResizeMode);
     }
 
+    /**
+     * Engines that letterbox the picture themselves get the whole view instead of a
+     * frame sized to the video aspect.
+     *
+     * <p>MPV draws into its own surface; VLC lays the picture out inside the window it
+     * is given through {@code setWindowSize()}. Letting AspectRatioFrameLayout size
+     * their surface was actively harmful: its cached ratio can be stale, which produced
+     * a 453x605 surface inside a 1080x605 view while VLC still rendered 1080 wide, so
+     * the right side of the picture was cut off. With FILL the frame, the surface and
+     * VLC's window are the same rectangle, and the engine letterboxes inside it - the
+     * same result EXO gets from VideoSize, without depending on the frame's own maths.
+     */
     private int effectiveResizeMode(int resizeMode) {
-        if (mService != null && player().isMpv() && !player().isMpvSurfaceDirect() && resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT) {
-            return AspectRatioFrameLayout.RESIZE_MODE_FILL;
-        }
+        if (resizeMode != AspectRatioFrameLayout.RESIZE_MODE_FIT || mService == null) return resizeMode;
+        PlayerManager manager = player();
+        if (manager.isVlc()) return AspectRatioFrameLayout.RESIZE_MODE_FILL;
+        if (manager.isMpv() && !manager.isMpvSurfaceDirect()) return AspectRatioFrameLayout.RESIZE_MODE_FILL;
         return resizeMode;
     }
 
