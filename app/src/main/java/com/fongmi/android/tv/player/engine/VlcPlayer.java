@@ -48,6 +48,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Media3 {@link SimpleBasePlayer} adapter around LibVLC.
@@ -60,6 +62,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, IVLCVout.OnNewVideoLayoutListener {
 
     private static final String TAG = "VlcPlayer";
+
+    private static final Pattern HLS_CODECS = Pattern.compile("CODECS=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
 
     private static final AtomicBoolean NATIVE_LOG_CAPTURED = new AtomicBoolean(false);
 
@@ -325,10 +329,17 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         if (hls || single) {
             Map<String, String> headers = com.fongmi.android.tv.player.exo.ExoUtil.extractHeaders(mediaItem);
             new Thread(() -> {
+                // Parse HLS CODECS= metadata on an OkHttp thread only. Do NOT call
+                // Media.parse() here: concurrent libvlc parse stalls nativeStop() on the
+                // main thread when the user switches episode (observed ANR at 10:58).
+                VlcTrackCatalog playlistCatalog = hls
+                        ? parsePlaylistCodecs(com.github.catvod.net.OkHttp.string(url, headers, 5000))
+                        : new VlcTrackCatalog();
                 String playable = hls ? hlsProxy.proxy(url, headers) : fileProxy.proxy(url, headers);
                 final String resolved = playable == null ? url : playable;
                 new android.os.Handler(Looper.getMainLooper()).post(() -> {
                     if (generation != openGeneration) return; // 已被后续切源取代，丢弃
+                    trackCatalog = playlistCatalog;
                     openUrl(resolved);
                 });
             }, "vlc-source-resolve").start();
@@ -339,11 +350,11 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
             invalidateState();
             return;
         }
+        trackCatalog = new VlcTrackCatalog();
         openUrl(url);
     }
 
     private void openUrl(String url) {
-        final int generation = openGeneration;
         vlc.stop();
         // Switching source destroys the old Vout. Detach the views so the new Vout
         // can bind its own Surface; otherwise areViewsAttached() stays true and
@@ -352,7 +363,6 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         // 不要在这里 clear()：加密流的 session 是后台 proxy() 刚建的，
         // 清掉它会导致 VLC 访问 /vlc/index.m3u8 时 expired。proxy() 内已有 TTL prune。
         releaseMedia();
-        trackCatalog = new VlcTrackCatalog();
         Media media = new Media(libVLC, Uri.parse(url));
         if (decode == PlayerEngine.SOFT) media.setHWDecoderEnabled(false, false);
         if (repeatOne) media.addOption(":input-repeat=65535");
@@ -364,34 +374,7 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         media.release();
         attachOutput();
         if (playWhenReady) vlc.play();
-        probeCodecs(url, generation);
         invalidateState();
-    }
-
-    /**
-     * The Media attached to MediaPlayer only reports the elementary streams VLC has
-     * currently selected. Use a separate parsed Media to enumerate all tracks so
-     * unselected tracks also show their real codec. This probe never plays anything.
-     */
-    private void probeCodecs(String url, int generation) {
-        new Thread(() -> {
-            Media probe = null;
-            try {
-                probe = new Media(libVLC, Uri.parse(url));
-                int flags = url.toLowerCase(Locale.US).startsWith("http") ? IMedia.Parse.ParseNetwork : IMedia.Parse.ParseLocal;
-                probe.parse(flags);
-                VlcTrackCatalog catalog = collectVlcTrackInfo(probe);
-                new android.os.Handler(Looper.getMainLooper()).post(() -> {
-                    if (generation != openGeneration) return;
-                    trackCatalog = catalog;
-                    refreshTracks();
-                });
-            } catch (Throwable ignored) {
-                // Codec probe is display-only; playback must not be affected.
-            } finally {
-                if (probe != null) probe.release();
-            }
-        }, "vlc-codec-probe").start();
     }
 
     private void releaseMedia() {
@@ -571,6 +554,51 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         return catalog;
     }
 
+    /** Read CODECS= from HLS master/media playlists without touching libvlc. */
+    private static VlcTrackCatalog parsePlaylistCodecs(String text) {
+        VlcTrackCatalog catalog = new VlcTrackCatalog();
+        if (TextUtils.isEmpty(text)) return catalog;
+        boolean hasVideo = false;
+        boolean hasAudio = false;
+        for (String line : text.split("\\r?\\n")) {
+            String upper = line.toUpperCase(Locale.US);
+            if (!upper.startsWith("#EXT-X-STREAM-INF") && !upper.startsWith("#EXT-X-MEDIA")) continue;
+            Matcher matcher = HLS_CODECS.matcher(line);
+            if (!matcher.find()) continue;
+            for (String codec : matcher.group(1).split(",")) {
+                String mime = hlsCodecMime(codec);
+                if (TextUtils.isEmpty(mime)) continue;
+                int type = mime.startsWith("video/") ? C.TRACK_TYPE_VIDEO : mime.startsWith("audio/") ? C.TRACK_TYPE_AUDIO : C.TRACK_TYPE_UNKNOWN;
+                if (type == C.TRACK_TYPE_VIDEO && hasVideo) continue;
+                if (type == C.TRACK_TYPE_AUDIO && hasAudio) continue;
+                if (type == C.TRACK_TYPE_VIDEO) hasVideo = true;
+                if (type == C.TRACK_TYPE_AUDIO) hasAudio = true;
+                catalog.byType.computeIfAbsent(type, ignored -> new ArrayList<>()).add(new VlcTrackInfo(codec, codec, 0, null));
+            }
+        }
+        return catalog;
+    }
+
+    private static String hlsCodecMime(String codec) {
+        if (TextUtils.isEmpty(codec)) return null;
+        String value = codec.trim().toLowerCase(Locale.US);
+        if (containsAny(value, "dvh1", "dvhe", "dolby-vision")) return MimeTypes.VIDEO_DOLBY_VISION;
+        if (containsAny(value, "hvc1", "hev1", "hevc", "h265")) return MimeTypes.VIDEO_H265;
+        if (containsAny(value, "avc1", "avc3", "h264")) return MimeTypes.VIDEO_H264;
+        if (containsAny(value, "av01", "av1")) return MimeTypes.VIDEO_AV1;
+        if (containsAny(value, "vp09", "vp9")) return MimeTypes.VIDEO_VP9;
+        if (containsAny(value, "vp08", "vp8")) return MimeTypes.VIDEO_VP8;
+        if (containsAny(value, "mp4v")) return "video/mp4v-es";
+        if (containsAny(value, "mp4a", "aac")) return MimeTypes.AUDIO_AAC;
+        if (containsAny(value, "ec-3", "eac3", "e-ac3")) return MimeTypes.AUDIO_E_AC3;
+        if (containsAny(value, "ac-3", "ac3")) return MimeTypes.AUDIO_AC3;
+        if (containsAny(value, "dts")) return MimeTypes.AUDIO_DTS;
+        if (containsAny(value, "opus")) return MimeTypes.AUDIO_OPUS;
+        if (containsAny(value, "vorbis")) return MimeTypes.AUDIO_VORBIS;
+        if (containsAny(value, "flac")) return MimeTypes.AUDIO_FLAC;
+        return null;
+    }
+
     private void appendTracks(List<Tracks.Group> groups, int type,
                               MediaPlayer.TrackDescription[] tracks, int selectedId,
                               VlcTrackCatalog catalog) {
@@ -583,14 +611,18 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
                 info = ordered.get(ordinal);
             }
             if (track.id >= 0) ordinal++;
-            String mime = mimeForCodec(type, info);
-            if (TextUtils.isEmpty(mime)) mime = fallbackMime(type);
             Format.Builder builder = new Format.Builder()
                     .setId(type + ":" + track.id)
-                    .setLabel(track.name)
-                    .setSampleMimeType(mime);
-            String codecs = info == null ? null : info.codecLabel();
-            if (!TextUtils.isEmpty(codecs)) builder.setCodecs(codecs);
+                    .setLabel(track.name);
+            // VLC's "Disable" entry is a UI action, not a media track. Leaving a fake
+            // x-unknown MIME on it pollutes the capability dialog with red boxes.
+            if (track.id >= 0) {
+                String mime = mimeForCodec(type, info);
+                if (TextUtils.isEmpty(mime)) mime = fallbackMime(type);
+                builder.setSampleMimeType(mime);
+                String codecs = info == null ? null : info.codecLabel();
+                if (!TextUtils.isEmpty(codecs)) builder.setCodecs(codecs);
+            }
             Format format = builder.build();
             TrackGroup group = new TrackGroup("vlc:" + type + ":" + track.id, format);
             boolean selected = track.id == selectedId;

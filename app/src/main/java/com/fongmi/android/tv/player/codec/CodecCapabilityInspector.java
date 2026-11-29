@@ -82,6 +82,9 @@ public final class CodecCapabilityInspector {
             if (type != C.TRACK_TYPE_VIDEO && type != C.TRACK_TYPE_AUDIO) continue;
             for (int i = 0; i < group.length; i++) {
                 Format format = group.getTrackFormat(i);
+                // VLC encodes its "Disable" action as id "<type>:-1"; it is not a real
+                // media track and must not be counted as an unknown-codec red box.
+                if (format != null && format.id != null && format.id.endsWith(":-1")) continue;
                 boolean selected = group.isTrackSelected(i);
                 String text = formatTrack(context, type,
                         type == C.TRACK_TYPE_VIDEO ? ++videoIndex : ++audioIndex,
@@ -362,6 +365,7 @@ public final class CodecCapabilityInspector {
             if (type != C.TRACK_TYPE_VIDEO && type != C.TRACK_TYPE_AUDIO) continue;
             for (int i = 0; i < group.length; i++) {
                 Format format = group.getTrackFormat(i);
+                if (format != null && format.id != null && format.id.endsWith(":-1")) continue;
                 String mime = getSampleMimeType(format);
                 if (TextUtils.isEmpty(mime)) continue;
                 int index = type == C.TRACK_TYPE_VIDEO ? ++videoIndex : ++audioIndex;
