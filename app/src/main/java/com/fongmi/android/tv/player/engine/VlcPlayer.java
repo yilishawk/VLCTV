@@ -664,9 +664,12 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         } else if (type == C.TRACK_TYPE_AUDIO) {
             if (containsAny(value, "ec-3", "eac3", "e-ac3")) return MimeTypes.AUDIO_E_AC3;
             if (containsAny(value, "ac-3", "ac3", "a52")) return MimeTypes.AUDIO_AC3;
+            // ADTS is an AAC transport stream. Match AAC/ADTS before "dts", otherwise
+            // the substring check contains("dts") also matches "adts" and mislabels
+            // AAC as audio/vnd.dts, producing a false "no system decoder" red box.
+            if (containsAny(value, "mp4a", "aac", "adts")) return MimeTypes.AUDIO_AAC;
             if (containsAny(value, "dts-hd", "dts hd", "dtsx", "dts:x")) return MimeTypes.AUDIO_DTS_HD;
             if (containsAny(value, "dts")) return MimeTypes.AUDIO_DTS;
-            if (containsAny(value, "mp4a", "aac")) return MimeTypes.AUDIO_AAC;
             if (containsAny(value, "mp3", "mpga")) return "audio/mpeg";
             if (containsAny(value, "opus")) return MimeTypes.AUDIO_OPUS;
             if (containsAny(value, "vorbis")) return MimeTypes.AUDIO_VORBIS;
