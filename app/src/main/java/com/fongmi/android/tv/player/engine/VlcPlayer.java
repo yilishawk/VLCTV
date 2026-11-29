@@ -497,13 +497,34 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
      */
     private boolean isAbnormalNarrow(int surfaceWidth, int surfaceHeight) {
         if (surfaceHeight <= 0 || !(videoOutput instanceof View view)) return false;
-        android.view.ViewParent parent = view.getParent();
+        // Only auto-correct FIT ("原始"). The user may deliberately pick 4:3 / 16:9 /
+        // fill / crop, which legitimately change the frame size - don't fight those.
+        androidx.media3.ui.AspectRatioFrameLayout frame = findContentFrame(view);
+        if (frame == null || frame.getResizeMode() != androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT) return false;
+        // Use the widest ancestor (the PlayerView, ~1080) as reference - NOT the
+        // direct parent, which is the content frame itself and may already be
+        // shrunk to 453. Comparing against that gives 453 < 453*0.7 = false.
         int containerWidth = 0;
-        if (parent instanceof android.view.ViewGroup group) containerWidth = group.getWidth();
+        android.view.ViewParent cursor = view.getParent();
+        while (cursor != null) {
+            if (cursor instanceof android.view.ViewGroup group && group.getWidth() > containerWidth) {
+                containerWidth = group.getWidth();
+            }
+            cursor = cursor.getParent();
+        }
         if (containerWidth <= 0) return false;
         // Portrait source: a narrow frame is correct, don't fight it.
         if (videoSize.width > 0 && videoSize.height > 0 && videoSize.width < videoSize.height) return false;
         return surfaceWidth < containerWidth * 0.7f;
+    }
+
+    private static androidx.media3.ui.AspectRatioFrameLayout findContentFrame(View view) {
+        android.view.ViewParent cursor = view.getParent();
+        while (cursor != null) {
+            if (cursor instanceof androidx.media3.ui.AspectRatioFrameLayout found) return found;
+            cursor = cursor.getParent();
+        }
+        return null;
     }
 
     /**
@@ -515,15 +536,7 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
 
     private void restoreContentAspect() {
         if (!(videoOutput instanceof View view)) return;
-        androidx.media3.ui.AspectRatioFrameLayout frame = null;
-        android.view.ViewParent cursor = view.getParent();
-        while (cursor != null) {
-            if (cursor instanceof androidx.media3.ui.AspectRatioFrameLayout found) {
-                frame = found;
-                break;
-            }
-            cursor = cursor.getParent();
-        }
+        androidx.media3.ui.AspectRatioFrameLayout frame = findContentFrame(view);
         if (frame == null) return;
         // Throttle: setAspectRatio triggers requestLayout -> surface resize -> this
         // callback again; without a guard that would loop.
