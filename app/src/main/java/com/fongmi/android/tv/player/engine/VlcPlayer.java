@@ -314,6 +314,9 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
 
     private int openGeneration;
 
+    /** 本次 open 的起点，只用于启动耗时日志（黑屏多久能被日志解释）。 */
+    private long openRequestedAt;
+
     private void openCurrent() {
         if (mediaItem == null) return;
         String url = mediaItem.localConfiguration == null ? null : mediaItem.localConfiguration.uri.toString();
@@ -322,6 +325,7 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
             invalidateState();
             return;
         }
+        openRequestedAt = System.currentTimeMillis();
         final int generation = ++openGeneration;
         hlsProxy.cancelPreload(); // 作废上一线路的在途预加载
         fileProxy.cancelPreload();
@@ -344,8 +348,10 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
                 VlcHlsProxy.MediaInfo info = hls ? hlsProxy.lastMediaInfo() : VlcHlsProxy.MediaInfo.EMPTY;
                 VlcTrackCatalog playlistCatalog = catalogFromMediaInfo(info);
                 final String resolved = playable == null ? url : playable;
+                final long resolveMs = System.currentTimeMillis() - openRequestedAt;
                 new android.os.Handler(Looper.getMainLooper()).post(() -> {
                     if (generation != openGeneration) return; // 已被后续切源取代，丢弃
+                    Log.d(TAG, "source resolved ms=" + resolveMs + " proxied=" + (playable != null));
                     trackCatalog = playlistCatalog;
                     // Playing the local proxy URL makes VLC report video=0x0 visible=0x0
                     // (see the "layout cb" log), so the resolution never reaches the UI.
@@ -387,7 +393,14 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         attachOutput();
         if (playWhenReady) vlc.play();
         invalidateState();
+        openedAt = System.currentTimeMillis();
+        firstLayoutLogged = false;
+        Log.d(TAG, "openUrl play sinceRequest=" + (openedAt - openRequestedAt) + "ms");
     }
+
+    /** 本次 open 真正交给 libvlc 的时刻，用来量"到首帧"这一段。 */
+    private long openedAt;
+    private boolean firstLayoutLogged;
 
     private void releaseMedia() {
         org.videolan.libvlc.interfaces.IMedia media = vlc.getMedia();
@@ -436,6 +449,10 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         int h = visibleHeight > 0 ? visibleHeight : height;
         Log.d(TAG, "layout cb video=" + width + "x" + height + " visible=" + w + "x" + h
                 + " sar=" + sarNum + "/" + sarDen + " output=" + describeOutput(videoOutput));
+        if (!firstLayoutLogged) {
+            firstLayoutLogged = true;
+            Log.d(TAG, "first layout sinceOpen=" + (System.currentTimeMillis() - openedAt) + "ms");
+        }
         if (w > 0 && h > 0) {
             publishVideoSize(w, h, sarNum, sarDen);
         } else {

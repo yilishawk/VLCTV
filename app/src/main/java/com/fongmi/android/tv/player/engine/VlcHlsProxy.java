@@ -55,6 +55,8 @@ public final class VlcHlsProxy extends NanoHTTPD {
     private static final long MAX_CACHE_BYTES = 128L * 1024 * 1024; // 内存缓存硬上限，防止 OOM
     private static final long PRELOAD_WINDOW_MS = 5 * 60 * 1000L;   // 只预加载未来 5 分钟内的分片
     private static final int MAX_PRELOAD_PER_TICK = 40;             // 单次 tick 最多提交，防止雪崩
+    /** proxy() 预改写的那份列表只交给 VLC 的第一次请求；超过这个时间就当作过期重新 fetch。 */
+    private static final long SEED_TTL_MS = 5000;
 
     /** CODECS 的值内部含逗号（"avc1.64001f,mp4a.40.2"），不能用按逗号切分的通用 attr()。 */
     private static final java.util.regex.Pattern HLS_CODECS =
@@ -132,6 +134,24 @@ public final class VlcHlsProxy extends NanoHTTPD {
     /** 切源/暂停停止时作废所有在途预加载任务。 */
     public void cancelPreload() {
         preloadGeneration.incrementAndGet();
+    }
+
+    /**
+     * 首帧分片先行：会话建好后立刻下载最前面几个分片。
+     *
+     * <p>与 preloadAround 的区别是这里不看预加载开关、也不看播放位置 —— VLC 马上就要
+     * 播第一个分片，提前拿下来纯粹是把它和 libvlc 的初始化重叠起来，不额外耗流量。
+     */
+    private void prefetchHead(int sessionId, Session s, int count) {
+        int submitted = 0;
+        for (Segment seg : s.segments) {
+            if (submitted >= count) break;
+            Target t = seg.target;
+            if (t == null || cache.containsKey(t.url) || inFlight.contains(t.url)) continue;
+            submitPreload(sessionId, t);
+            submitted++;
+        }
+        if (submitted > 0) log("prefetch head submitted=%d", submitted);
     }
 
     /** 最近一次 proxy() 解析到的 m3u8 媒体信息；没有解析到就返回 {@link MediaInfo#EMPTY}。 */
@@ -265,6 +285,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
      * 否则返回 null（调用方直接用原 URL）。master/fMP4/byterange 不在支持范围；探测/取 key 失败降级返回 null。
      */
     public synchronized String proxy(String url, Map<String, String> headers) {
+        long startedAt = System.currentTimeMillis();
         mediaInfo = MediaInfo.EMPTY; // 先清空，避免上一路的 codec/分辨率串到这一路
         sniffedAudioCodec = null;
         if (TextUtils.isEmpty(url)) return null;
@@ -336,12 +357,23 @@ public final class VlcHlsProxy extends NanoHTTPD {
         s.keyUri = keyUri;
         sessions.put(id, s);
         prune();
+        // VLC 拿到代理地址后马上就来要 index.m3u8，而这份列表刚刚已经下载过了：
+        // 先改写好留给 servePlaylist 直接用，并把头两个分片丢进预加载。这样 VLC
+        // 的第一个请求和第一个分片都不用再等一次往返，黑屏时间能少 0.5-1 秒。
+        long seedStart = System.currentTimeMillis();
+        RewriteResult seed = rewrite(fetched.finalUrl, fetched.text, id, s);
+        if (seed != null) {
+            s.seed = seed;
+            s.seedAt = System.currentTimeMillis();
+            prefetchHead(id, s, 2);
+            log("seed ready ms=%d segments=%d", System.currentTimeMillis() - seedStart, seed.segments);
+        }
         // 从 master 里解析出实际播放那一路的 RESOLUTION / CODECS，供 VlcPlayer 兜底。
         MediaInfo info = parseMediaInfo(selected == null ? null : selected.attributes, rootText);
         mediaInfo = info;
         String proxyUrl = baseUrl() + "/vlc/index.m3u8?s=" + id;
-        log("enabled session=%d kind=%s key=%s url=%s proxy=%s info=%s",
-                id, kind, keyUri, shortUrl(playUrl), proxyUrl, info);
+        log("enabled session=%d kind=%s key=%s url=%s proxy=%s info=%s ms=%d",
+                id, kind, keyUri, shortUrl(playUrl), proxyUrl, info, System.currentTimeMillis() - startedAt);
         return proxyUrl;
     }
 
@@ -398,6 +430,17 @@ public final class VlcHlsProxy extends NanoHTTPD {
         int id = parseInt(hs.getParms().get("s"), -1);
         Session s = sessions.get(id);
         if (s == null) return error("expired session");
+        // 唯一例外：proxy() 刚刚下载并改写好的那一份，只交给第一次请求（TTL 内），
+        // 之后一律重新 fetch，直播刷新与动态 key 的行为不受影响。
+        RewriteResult seed = s.seed;
+        if (seed != null) {
+            s.seed = null;
+            if (System.currentTimeMillis() - s.seedAt <= SEED_TTL_MS) {
+                byte[] seeded = seed.playlist.getBytes(StandardCharsets.UTF_8);
+                log("playlist session=%d segments=%d bytes=%d seed=true", id, seed.segments, seeded.length);
+                return noCache(newFixedLengthResponse(Status.OK, MIME_M3U8, new ByteArrayInputStream(seeded), seeded.length));
+            }
+        }
         Fetched fetched = fetchText(s.url, s.headers);
         PlaylistKind kind = probe(fetched.text, fetched.finalUrl);
         if (kind == PlaylistKind.UNSUPPORTED || kind == PlaylistKind.MASTER) return error("unsupported playlist");
@@ -443,6 +486,14 @@ public final class VlcHlsProxy extends NanoHTTPD {
             sniffAudioCodec(cached);
             return noCache(newFixedLengthResponse(Status.OK, MIME_TS, new ByteArrayInputStream(cached), cached.length));
         }
+        // 这个分片正被预加载下载（proxy() 的 prefetchHead 或播放中的窗口预加载）：
+        // 等它落地后直接吐缓存，不要为了同一个 URL 再开一次请求去抢带宽。
+        cached = awaitInflight(target.url);
+        if (cached != null) {
+            sniffAudioCodec(cached);
+            log("item joined preload id=%s bytes=%d", tid, cached.length);
+            return noCache(newFixedLengthResponse(Status.OK, MIME_TS, new ByteArrayInputStream(cached), cached.length));
+        }
         byte[] body;
         try (okhttp3.Response response = fetchBytes(target.url, s.headers)) {
             if (!response.isSuccessful() || response.body() == null) {
@@ -465,6 +516,27 @@ public final class VlcHlsProxy extends NanoHTTPD {
         putCache(target.url, plain);
         sniffAudioCodec(plain);
         return noCache(newFixedLengthResponse(Status.OK, MIME_TS, new ByteArrayInputStream(plain), plain.length));
+    }
+
+    /**
+     * 等一个正在预加载的分片落地（最多 2 秒）。拿到就返回明文，拿不到返回 null，
+     * 由调用方自己去下载 —— 预加载失败或太慢都不会把播放卡死。
+     */
+    private byte[] awaitInflight(String url) {
+        if (!inFlight.contains(url)) return null;
+        long deadline = System.currentTimeMillis() + 2000;
+        while (System.currentTimeMillis() < deadline) {
+            byte[] cached = getCache(url);
+            if (cached != null) return cached;
+            if (!inFlight.contains(url)) return getCache(url);
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+        }
+        return null;
     }
 
     /** 重写 m3u8：删掉 KEY 行，ts URI 改成本地明文 item URL，并记录每个分片的 key/IV。 */
@@ -909,6 +981,13 @@ public final class VlcHlsProxy extends NanoHTTPD {
         byte[] iv;
         String keyUri;
         List<Segment> segments = new ArrayList<>(); // 按播放时间有序
+        /**
+         * proxy() 探测时已经下载并改写好的列表。VLC 紧接着就来要 index.m3u8，
+         * 直接把它交出去，省掉一次完全相同的往返；只用一次，之后仍走实时 fetch，
+         * 动态 key / 直播列表的语义不变。
+         */
+        RewriteResult seed;
+        long seedAt;
 
         Session(String url, Map<String, String> headers, byte[] key, byte[] iv) {
             this.url = url;
