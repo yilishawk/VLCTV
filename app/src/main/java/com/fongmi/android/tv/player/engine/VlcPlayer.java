@@ -378,7 +378,7 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
             Media probe = null;
             try {
                 probe = new Media(libVLC, Uri.parse(url));
-                int flags = url.toLowerCase(Locale.US).startsWith("http") ? IMedia.ParseFlags.ParseNetwork : IMedia.ParseFlags.ParseLocal;
+                int flags = url.toLowerCase(Locale.US).startsWith("http") ? IMedia.Parse.ParseNetwork : IMedia.Parse.ParseLocal;
                 probe.parse(flags);
                 VlcTrackCatalog catalog = collectVlcTrackInfo(probe);
                 new android.os.Handler(Looper.getMainLooper()).post(() -> {
