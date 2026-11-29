@@ -449,20 +449,79 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
             videoSize = size;
             Log.d(TAG, "publishVideoSize " + pixelWidth + "x" + h + " sar=" + sarNum + "/" + sarDen);
             invalidateState();
+            // The surface is attached asynchronously; re-check its layout after the
+            // video size lands so a stale narrow content frame gets corrected even
+            // if no further layout change event arrives.
+            new android.os.Handler(Looper.getMainLooper()).postDelayed(() -> {
+                if (videoOutput != null) applyWindowSize();
+            }, 150);
         }
     }
 
-    /** Tell VLC the real pixel size of the current output surface. */
+    /**
+     * Tell VLC the real pixel size of the current output surface.
+     *
+     * <p>The media3-ui fork's AspectRatioFrameLayout can cache a stale or wrong
+     * oriAspectRatio (its setAspectRatio() skips updates when the transient
+     * resize-mode value happens to equal the incoming ratio). When that happens
+     * the content frame - and hence the SurfaceView - gets laid out much narrower
+     * than the view, VLC renders into that narrow window and the picture appears
+     * shrunk in the middle with black bars. Guard against it: if the surface is
+     * far narrower than the aspect ratio implied by the real video size, re-push
+     * the correct ratio into the content frame and skip feeding VLC the bad size.
+     */
     private void applyWindowSize() {
         if (videoOutput == null) return;
         int[] size = outputSize(videoOutput);
         if (size == null || size[0] <= 0 || size[1] <= 0) return;
+        if (isAbnormalNarrow(size[0], size[1])) {
+            Log.d(TAG, "applyWindowSize skip abnormal narrow " + size[0] + "x" + size[1]
+                    + " videoSize=" + videoSize.width + "x" + videoSize.height);
+            restoreContentAspect();
+            return;
+        }
         try {
             vlc.getVLCVout().setWindowSize(size[0], size[1]);
             Log.d(TAG, "setWindowSize " + size[0] + "x" + size[1]);
         } catch (Throwable error) {
             Log.w(TAG, "setWindowSize failed", error);
         }
+    }
+
+    /** True when the surface width is far below what the decoded video aspect requires. */
+    private boolean isAbnormalNarrow(int surfaceWidth, int surfaceHeight) {
+        if (videoSize.width <= 0 || videoSize.height <= 0 || surfaceHeight <= 0) return false;
+        float expected = (float) videoSize.width / videoSize.height;
+        float actual = (float) surfaceWidth / surfaceHeight;
+        // Allow generous tolerance; only catch gross shrink (e.g. 0.8 instead of 1.78).
+        return actual < expected * 0.7f;
+    }
+
+    /**
+     * Force the media3-ui content frame back to the decoded video aspect ratio.
+     * setAspectRatio() in the fork ignores a value equal to its cached field, so
+     * nudge it to a different value first to guarantee the requestLayout path runs.
+     */
+    private void restoreContentAspect() {
+        if (!(videoOutput instanceof View view)) return;
+        androidx.media3.ui.AspectRatioFrameLayout frame = null;
+        android.view.ViewParent cursor = view.getParent();
+        while (cursor != null) {
+            if (cursor instanceof androidx.media3.ui.AspectRatioFrameLayout found) {
+                frame = found;
+                break;
+            }
+            cursor = cursor.getParent();
+        }
+        if (frame == null) return;
+        float ratio = (float) videoSize.width / videoSize.height;
+        if (ratio <= 0) return;
+        // Nudge off then back: setAspectRatio() in the fork ignores a value equal
+        // to its cached field, so the first call guarantees the update path runs.
+        frame.setAspectRatio(ratio + 0.01f);
+        frame.setAspectRatio(ratio);
+        frame.requestLayout();
+        Log.d(TAG, "restoreContentAspect ratio=" + ratio);
     }
 
     private static int[] outputSize(Object output) {
