@@ -94,6 +94,7 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
     private PlaybackParameters playbackParameters = PlaybackParameters.DEFAULT;
     private PlaybackException playerError;
     private Tracks currentTracks = Tracks.EMPTY;
+    private VlcTrackCatalog trackCatalog = new VlcTrackCatalog();
     private VideoSize videoSize = VideoSize.UNKNOWN;
     private int playbackState = Player.STATE_IDLE;
     private boolean playWhenReady = true;
@@ -342,6 +343,7 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
     }
 
     private void openUrl(String url) {
+        final int generation = openGeneration;
         vlc.stop();
         // Switching source destroys the old Vout. Detach the views so the new Vout
         // can bind its own Surface; otherwise areViewsAttached() stays true and
@@ -350,6 +352,7 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         // 不要在这里 clear()：加密流的 session 是后台 proxy() 刚建的，
         // 清掉它会导致 VLC 访问 /vlc/index.m3u8 时 expired。proxy() 内已有 TTL prune。
         releaseMedia();
+        trackCatalog = new VlcTrackCatalog();
         Media media = new Media(libVLC, Uri.parse(url));
         if (decode == PlayerEngine.SOFT) media.setHWDecoderEnabled(false, false);
         if (repeatOne) media.addOption(":input-repeat=65535");
@@ -361,7 +364,34 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         media.release();
         attachOutput();
         if (playWhenReady) vlc.play();
+        probeCodecs(url, generation);
         invalidateState();
+    }
+
+    /**
+     * The Media attached to MediaPlayer only reports the elementary streams VLC has
+     * currently selected. Use a separate parsed Media to enumerate all tracks so
+     * unselected tracks also show their real codec. This probe never plays anything.
+     */
+    private void probeCodecs(String url, int generation) {
+        new Thread(() -> {
+            Media probe = null;
+            try {
+                probe = new Media(libVLC, Uri.parse(url));
+                int flags = url.toLowerCase(Locale.US).startsWith("http") ? IMedia.ParseFlags.ParseNetwork : IMedia.ParseFlags.ParseLocal;
+                probe.parse(flags);
+                VlcTrackCatalog catalog = collectVlcTrackInfo(probe);
+                new android.os.Handler(Looper.getMainLooper()).post(() -> {
+                    if (generation != openGeneration) return;
+                    trackCatalog = catalog;
+                    refreshTracks();
+                });
+            } catch (Throwable ignored) {
+                // Codec probe is display-only; playback must not be affected.
+            } finally {
+                if (probe != null) probe.release();
+            }
+        }, "vlc-codec-probe").start();
     }
 
     private void releaseMedia() {
@@ -500,6 +530,7 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
     private void refreshTracks() {
         try {
             VlcTrackCatalog catalog = collectVlcTrackInfo();
+            catalog.merge(trackCatalog);
             List<Tracks.Group> groups = new ArrayList<>();
             appendTracks(groups, C.TRACK_TYPE_VIDEO, vlc.getVideoTracks(), vlc.getVideoTrack(), catalog);
             appendTracks(groups, C.TRACK_TYPE_AUDIO, vlc.getAudioTracks(), vlc.getAudioTrack(), catalog);
@@ -517,9 +548,12 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
      * Media object can be released on source switches.
      */
     private VlcTrackCatalog collectVlcTrackInfo() {
+        return collectVlcTrackInfo(vlc.getMedia());
+    }
+
+    private static VlcTrackCatalog collectVlcTrackInfo(IMedia media) {
         VlcTrackCatalog catalog = new VlcTrackCatalog();
         try {
-            IMedia media = vlc.getMedia();
             if (media == null) return catalog;
             int count = media.getTrackCount();
             for (int i = 0; i < count; i++) {
@@ -635,6 +669,20 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
     private static final class VlcTrackCatalog {
         final Map<String, VlcTrackInfo> byId = new HashMap<>();
         final Map<Integer, List<VlcTrackInfo>> byType = new HashMap<>();
+
+        void merge(VlcTrackCatalog other) {
+            if (other == null) return;
+            for (Map.Entry<String, VlcTrackInfo> entry : other.byId.entrySet()) {
+                byId.putIfAbsent(entry.getKey(), entry.getValue());
+            }
+            for (Map.Entry<Integer, List<VlcTrackInfo>> entry : other.byType.entrySet()) {
+                List<VlcTrackInfo> tracks = byType.computeIfAbsent(entry.getKey(), ignored -> new ArrayList<>());
+                if (tracks.size() < entry.getValue().size()) {
+                    tracks.clear();
+                    tracks.addAll(entry.getValue());
+                }
+            }
+        }
     }
 
     private static final class VlcTrackInfo {
@@ -707,6 +755,7 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         prepared = false;
         playerError = null;
         currentTracks = Tracks.EMPTY;
+        trackCatalog = new VlcTrackCatalog();
         videoSize = VideoSize.UNKNOWN;
         return Futures.immediateVoidFuture();
     }
@@ -775,6 +824,7 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         loading = false;
         playbackState = Player.STATE_IDLE;
         currentTracks = Tracks.EMPTY;
+        trackCatalog = new VlcTrackCatalog();
         videoSize = VideoSize.UNKNOWN;
         invalidateState();
     }
