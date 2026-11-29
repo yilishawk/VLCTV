@@ -3,6 +3,7 @@ package com.fongmi.android.tv.player.engine;
 import android.content.Context;
 import android.net.Uri;
 import android.os.Looper;
+import android.text.TextUtils;
 import android.util.Log;
 import android.view.Surface;
 import android.view.View;
@@ -16,6 +17,7 @@ import androidx.annotation.Nullable;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.PlaybackParameters;
 import androidx.media3.common.Player;
@@ -33,6 +35,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import org.videolan.libvlc.LibVLC;
 import org.videolan.libvlc.Media;
 import org.videolan.libvlc.MediaPlayer;
+import org.videolan.libvlc.interfaces.IMedia;
 import org.videolan.libvlc.interfaces.IVLCVout;
 
 import java.io.File;
@@ -40,7 +43,9 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -494,10 +499,11 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
      */
     private void refreshTracks() {
         try {
+            VlcTrackCatalog catalog = collectVlcTrackInfo();
             List<Tracks.Group> groups = new ArrayList<>();
-            appendTracks(groups, C.TRACK_TYPE_VIDEO, vlc.getVideoTracks(), vlc.getVideoTrack());
-            appendTracks(groups, C.TRACK_TYPE_AUDIO, vlc.getAudioTracks(), vlc.getAudioTrack());
-            appendTracks(groups, C.TRACK_TYPE_TEXT, vlc.getSpuTracks(), vlc.getSpuTrack());
+            appendTracks(groups, C.TRACK_TYPE_VIDEO, vlc.getVideoTracks(), vlc.getVideoTrack(), catalog);
+            appendTracks(groups, C.TRACK_TYPE_AUDIO, vlc.getAudioTracks(), vlc.getAudioTrack(), catalog);
+            appendTracks(groups, C.TRACK_TYPE_TEXT, vlc.getSpuTracks(), vlc.getSpuTrack(), catalog);
             currentTracks = groups.isEmpty() ? Tracks.EMPTY : new Tracks(groups);
         } catch (Throwable error) {
             currentTracks = Tracks.EMPTY;
@@ -505,21 +511,164 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         invalidateState();
     }
 
+    /**
+     * MediaPlayer.TrackDescription only carries id/name. The real codec lives on the
+     * underlying Media's IMedia.Track, so read it here and keep a copy before the
+     * Media object can be released on source switches.
+     */
+    private VlcTrackCatalog collectVlcTrackInfo() {
+        VlcTrackCatalog catalog = new VlcTrackCatalog();
+        try {
+            IMedia media = vlc.getMedia();
+            if (media == null) return catalog;
+            int count = media.getTrackCount();
+            for (int i = 0; i < count; i++) {
+                IMedia.Track track = media.getTrack(i);
+                if (track == null) continue;
+                int type = media3TrackType(track.type);
+                if (type == C.TRACK_TYPE_UNKNOWN) continue;
+                VlcTrackInfo info = new VlcTrackInfo(track.codec, track.originalCodec, track.fourcc, track.description);
+                catalog.byId.put(trackKey(type, track.id), info);
+                catalog.byType.computeIfAbsent(type, ignored -> new ArrayList<>()).add(info);
+            }
+        } catch (Throwable ignored) {
+            // Codec info is best effort; unknown MIME is still better than no track list.
+        }
+        return catalog;
+    }
+
     private void appendTracks(List<Tracks.Group> groups, int type,
-                              MediaPlayer.TrackDescription[] tracks, int selectedId) {
+                              MediaPlayer.TrackDescription[] tracks, int selectedId,
+                              VlcTrackCatalog catalog) {
         if (tracks == null) return;
+        List<VlcTrackInfo> ordered = catalog.byType.get(type);
+        int ordinal = 0;
         for (MediaPlayer.TrackDescription track : tracks) {
-            String mime = type == C.TRACK_TYPE_VIDEO ? androidx.media3.common.MimeTypes.VIDEO_UNKNOWN
-                    : type == C.TRACK_TYPE_AUDIO ? androidx.media3.common.MimeTypes.AUDIO_UNKNOWN
-                    : androidx.media3.common.MimeTypes.TEXT_UNKNOWN;
-            Format format = new Format.Builder()
+            VlcTrackInfo info = catalog.byId.get(trackKey(type, track.id));
+            if (info == null && ordered != null && track.id >= 0 && ordinal < ordered.size()) {
+                info = ordered.get(ordinal);
+            }
+            if (track.id >= 0) ordinal++;
+            String mime = mimeForCodec(type, info);
+            if (TextUtils.isEmpty(mime)) mime = fallbackMime(type);
+            Format.Builder builder = new Format.Builder()
                     .setId(type + ":" + track.id)
                     .setLabel(track.name)
-                    .setSampleMimeType(mime)
-                    .build();
+                    .setSampleMimeType(mime);
+            String codecs = info == null ? null : info.codecLabel();
+            if (!TextUtils.isEmpty(codecs)) builder.setCodecs(codecs);
+            Format format = builder.build();
             TrackGroup group = new TrackGroup("vlc:" + type + ":" + track.id, format);
             boolean selected = track.id == selectedId;
             groups.add(new Tracks.Group(group, false, new int[]{C.FORMAT_HANDLED}, new boolean[]{selected}));
+        }
+    }
+
+    private static int media3TrackType(int vlcType) {
+        if (vlcType == IMedia.Track.Type.Video) return C.TRACK_TYPE_VIDEO;
+        if (vlcType == IMedia.Track.Type.Audio) return C.TRACK_TYPE_AUDIO;
+        if (vlcType == IMedia.Track.Type.Text) return C.TRACK_TYPE_TEXT;
+        return C.TRACK_TYPE_UNKNOWN;
+    }
+
+    private static String trackKey(int type, int id) {
+        return type + ":" + id;
+    }
+
+    private static String fallbackMime(int type) {
+        return type == C.TRACK_TYPE_VIDEO ? MimeTypes.VIDEO_UNKNOWN
+                : type == C.TRACK_TYPE_AUDIO ? MimeTypes.AUDIO_UNKNOWN
+                : MimeTypes.TEXT_UNKNOWN;
+    }
+
+    private static String mimeForCodec(int type, VlcTrackInfo info) {
+        if (info == null) return null;
+        String value = info.searchText().toLowerCase(Locale.US);
+        if (TextUtils.isEmpty(value)) return null;
+        if (type == C.TRACK_TYPE_VIDEO) {
+            if (containsAny(value, "dvh1", "dvhe", "dolby vision", "dolby-vision")) return MimeTypes.VIDEO_DOLBY_VISION;
+            if (containsAny(value, "hvc1", "hev1", "hevc", "h265")) return MimeTypes.VIDEO_H265;
+            if (containsAny(value, "avc1", "avc3", "h264", "x264")) return MimeTypes.VIDEO_H264;
+            if (containsAny(value, "av01", "av1")) return MimeTypes.VIDEO_AV1;
+            if (containsAny(value, "vp09", "vp9")) return MimeTypes.VIDEO_VP9;
+            if (containsAny(value, "vp08", "vp8")) return MimeTypes.VIDEO_VP8;
+            if (containsAny(value, "mp4v", "mpeg4", "mpeg-4 visual", "divx", "xvid")) return "video/mp4v-es";
+            if (containsAny(value, "mp2v", "mpeg2", "mpeg-2")) return MimeTypes.VIDEO_MPEG2;
+            if (containsAny(value, "h263", "s263")) return MimeTypes.VIDEO_H263;
+        } else if (type == C.TRACK_TYPE_AUDIO) {
+            if (containsAny(value, "ec-3", "eac3", "e-ac3")) return MimeTypes.AUDIO_E_AC3;
+            if (containsAny(value, "ac-3", "ac3", "a52")) return MimeTypes.AUDIO_AC3;
+            if (containsAny(value, "dts-hd", "dts hd", "dtsx", "dts:x")) return MimeTypes.AUDIO_DTS_HD;
+            if (containsAny(value, "dts")) return MimeTypes.AUDIO_DTS;
+            if (containsAny(value, "mp4a", "aac")) return MimeTypes.AUDIO_AAC;
+            if (containsAny(value, "mp3", "mpga")) return "audio/mpeg";
+            if (containsAny(value, "opus")) return MimeTypes.AUDIO_OPUS;
+            if (containsAny(value, "vorbis")) return MimeTypes.AUDIO_VORBIS;
+            if (containsAny(value, "flac")) return MimeTypes.AUDIO_FLAC;
+            if (containsAny(value, "alac")) return MimeTypes.AUDIO_ALAC;
+            if (containsAny(value, "samr", "amr")) return MimeTypes.AUDIO_AMR_NB;
+        } else if (type == C.TRACK_TYPE_TEXT) {
+            if (containsAny(value, "webvtt", "vtt")) return MimeTypes.TEXT_VTT;
+        }
+        return null;
+    }
+
+    private static boolean containsAny(String value, String... candidates) {
+        for (String candidate : candidates) {
+            if (!TextUtils.isEmpty(candidate) && value.contains(candidate)) return true;
+        }
+        return false;
+    }
+
+    private static String fourccToString(int fourcc) {
+        if (fourcc <= 0) return "";
+        char[] chars = new char[]{
+                (char) (fourcc & 0xFF),
+                (char) ((fourcc >> 8) & 0xFF),
+                (char) ((fourcc >> 16) & 0xFF),
+                (char) ((fourcc >> 24) & 0xFF)
+        };
+        for (char c : chars) if (c < 0x20 || c > 0x7E) return "";
+        return new String(chars);
+    }
+
+    private static final class VlcTrackCatalog {
+        final Map<String, VlcTrackInfo> byId = new HashMap<>();
+        final Map<Integer, List<VlcTrackInfo>> byType = new HashMap<>();
+    }
+
+    private static final class VlcTrackInfo {
+        final String codec;
+        final String originalCodec;
+        final int fourcc;
+        final String description;
+
+        VlcTrackInfo(String codec, String originalCodec, int fourcc, String description) {
+            this.codec = codec;
+            this.originalCodec = originalCodec;
+            this.fourcc = fourcc;
+            this.description = description;
+        }
+
+        String codecLabel() {
+            String fourccText = fourccToString(fourcc);
+            if (!TextUtils.isEmpty(originalCodec) && !"unknown".equalsIgnoreCase(originalCodec)) return originalCodec;
+            if (!TextUtils.isEmpty(fourccText) && !"unknown".equalsIgnoreCase(fourccText)) return fourccText;
+            if (!TextUtils.isEmpty(codec) && !"unknown".equalsIgnoreCase(codec)) return codec;
+            return description;
+        }
+
+        String searchText() {
+            StringBuilder builder = new StringBuilder();
+            appendText(builder, codec);
+            appendText(builder, originalCodec);
+            appendText(builder, fourccToString(fourcc));
+            appendText(builder, description);
+            return builder.toString();
+        }
+
+        private static void appendText(StringBuilder builder, String value) {
+            if (!TextUtils.isEmpty(value)) builder.append(' ').append(value);
         }
     }
 
