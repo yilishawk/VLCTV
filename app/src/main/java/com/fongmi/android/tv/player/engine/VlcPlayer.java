@@ -558,8 +558,18 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         int containerHeight = container.getHeight();
         if (containerWidth <= 0 || containerHeight <= 0) return false;
         float ratio = (float) videoWidth / videoHeight;
-        int width = Math.min(containerWidth, Math.round(containerHeight * ratio));
-        int height = Math.round(width / ratio);
+        int width;
+        int height;
+        // A 16:9 video in a 1080x605 view differs by 0.4%; snapping to the container
+        // avoids a 2px sliver of black on each side. Anything further off (e.g. a
+        // 2.35:1 source) is letterboxed as usual.
+        if (Math.abs(((float) containerWidth / containerHeight) / ratio - 1f) <= 0.01f) {
+            width = containerWidth;
+            height = containerHeight;
+        } else {
+            width = Math.min(containerWidth, Math.round(containerHeight * ratio));
+            height = Math.round(width / ratio);
+        }
         if (width <= 0 || height <= 0) return false;
         android.view.ViewGroup.LayoutParams params = frame.getLayoutParams();
         if (params == null) return false;
