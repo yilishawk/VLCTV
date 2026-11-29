@@ -247,7 +247,11 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
 
     @Override
     protected State getState() {
-        int state = playbackState;
+        // SimpleBasePlayer 的硬约束：playlist 为空时 state 只能是 IDLE/ENDED。
+        // 切集时 stop() 会清掉 mediaItem，而后台 resolve 线程稍后仍可能回调
+        // openUrl -> invalidateState()，那时 state 还是 BUFFERING，就会抛
+        // "Empty playlist only allowed in STATE_IDLE or STATE_ENDED" 直接崩溃。
+        int state = mediaItem == null ? Player.STATE_IDLE : playbackState;
         boolean isLoading = loading && state != Player.STATE_IDLE && state != Player.STATE_ENDED;
         boolean firstFrame = newlyRenderedFirstFrame;
         newlyRenderedFirstFrame = false;
@@ -373,6 +377,7 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
     }
 
     private void openUrl(String url) {
+        if (mediaItem == null) return; // stop() 已清空 mediaItem：后台解析迟到的回调，丢弃
         vlc.stop();
         // Switching source destroys the old Vout. Detach the views so the new Vout
         // can bind its own Surface; otherwise areViewsAttached() stays true and
@@ -939,6 +944,14 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
     }
 
     private void stopInternal() {
+        // 先把代理里正在卡住的 HTTP 请求取消掉：libvlc 的 stop() 要等 access/demux 线程退出，
+        // 而它们正阻塞在代理的读上（慢源 45 秒读超时）。不取消的话主线程会跟着卡十几秒，
+        // 系统直接判 ANR（18:12 实测 input dispatching timed out）。取消后 stop 立刻返回。
+        try {
+            hlsProxy.cancelRequests();
+            fileProxy.cancelRequests();
+        } catch (Throwable ignored) {
+        }
         try {
             vlc.stop();
         } catch (Throwable ignored) {

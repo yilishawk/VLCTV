@@ -65,6 +65,8 @@ public final class VlcHlsProxy extends NanoHTTPD {
             java.util.regex.Pattern.compile("RESOLUTION=(\\d{2,5})x(\\d{2,5})", java.util.regex.Pattern.CASE_INSENSITIVE);
 
     private final OkHttpClient client;
+    /** 分片专用：读超时放宽到 45 秒（慢 CDN 上单个分片可能要 30 秒以上）。 */
+    private final OkHttpClient itemClient;
     private final Map<Integer, Session> sessions = new ConcurrentHashMap<>();
     private final Map<String, Target> targets = new ConcurrentHashMap<>();
     private final AtomicInteger nextSession = new AtomicInteger();
@@ -73,6 +75,8 @@ public final class VlcHlsProxy extends NanoHTTPD {
 
     /** 明文 TS 内存缓存：key=原始 ts URL，LRU，按字节淘汰。serveItem 命中即直接返回。 */
     private final LinkedHashMap<String, byte[]> cache = new LinkedHashMap<>(16, 0.75f, true);
+    /** 在途 HTTP 调用，停播时全部取消（见 cancelRequests）。 */
+    private final java.util.Set<okhttp3.Call> activeCalls = ConcurrentHashMap.newKeySet();
     private final AtomicLong cacheBytes = new AtomicLong();
     private final java.util.Set<String> inFlight = ConcurrentHashMap.newKeySet();
     private volatile ExecutorService preloadExecutor;
@@ -92,12 +96,25 @@ public final class VlcHlsProxy extends NanoHTTPD {
     private volatile String sniffedAudioCodec;
     private volatile Runnable audioCodecListener;
 
+    /**
+     * 第一个分片是否已经成功交给 VLC。
+     *
+     * <p>首帧之前不做窗口预加载：慢源（实测 20-38KB/s）上 4 线程预加载 + 40 个分片排队
+     * 会把带宽从 VLC 正等着的那个分片手里抢走，实测就是这样把首分片拖到 20 秒读超时，
+     * 结果时钟在走、画面永远不出来。播放真正拿到数据之后再预加载才有意义。
+     */
+    private volatile boolean servedFirstItem;
+
     public VlcHlsProxy() {
         super("127.0.0.1", 0);
         client = BundledCaTrust.apply(new OkHttpClient.Builder()
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
                 .writeTimeout(20, TimeUnit.SECONDS))
+                .build();
+        // 分片走这个：慢源上单个分片可能要 30 秒以上（见 fetchBytes 注释）。
+        itemClient = client.newBuilder()
+                .readTimeout(45, TimeUnit.SECONDS)
                 .build();
     }
 
@@ -107,6 +124,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
      */
     public void preloadAround(long positionMs) {
         if (!PreloadSetting.isPreload(PlayerSetting.VLC)) return;
+        if (!servedFirstItem) return; // 首帧还没拿到，先让 VLC 把带宽用在正在播的分片上
         long now = System.currentTimeMillis();
         if (now - lastPreloadAtMs < 1500) return; // TimeChanged 很频繁，1.5s 节流
         lastPreloadAtMs = now;
@@ -134,6 +152,36 @@ public final class VlcHlsProxy extends NanoHTTPD {
     /** 切源/暂停停止时作废所有在途预加载任务。 */
     public void cancelPreload() {
         preloadGeneration.incrementAndGet();
+    }
+
+    /**
+     * 取消所有在途 HTTP 请求。
+     *
+     * <p>停播时必须调用：libvlc 的 {@code stop()} 会等 access/demux 线程退出，而它们正
+     * 阻塞在代理的读上（慢源分片 45 秒读超时）。不取消的话主线程跟着卡十几秒，
+     * 系统直接判 ANR。取消后代理立刻返回错误，libvlc 的读也随之结束。
+     */
+    public void cancelRequests() {
+        int count = activeCalls.size();
+        for (okhttp3.Call call : activeCalls) {
+            try {
+                call.cancel();
+            } catch (Throwable ignored) {
+            }
+        }
+        activeCalls.clear();
+        if (count > 0) log("cancelRequests n=%d", count);
+    }
+
+    /** 统一的调用入口：登记在途 Call，停播时才能一次性取消。 */
+    private okhttp3.Response execute(OkHttpClient httpClient, okhttp3.Request request) throws IOException {
+        okhttp3.Call call = httpClient.newCall(request);
+        activeCalls.add(call);
+        try {
+            return call.execute();
+        } finally {
+            activeCalls.remove(call);
+        }
     }
 
     /**
@@ -288,6 +336,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
         long startedAt = System.currentTimeMillis();
         mediaInfo = MediaInfo.EMPTY; // 先清空，避免上一路的 codec/分辨率串到这一路
         sniffedAudioCodec = null;
+        servedFirstItem = false;
         if (TextUtils.isEmpty(url)) return null;
         String lower = url.toLowerCase(Locale.US);
         if (!lower.contains(".m3u8")) return null;
@@ -365,7 +414,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
         if (seed != null) {
             s.seed = seed;
             s.seedAt = System.currentTimeMillis();
-            prefetchHead(id, s, 2);
+            prefetchHead(id, s, 1);
             log("seed ready ms=%d segments=%d", System.currentTimeMillis() - seedStart, seed.segments);
         }
         // 从 master 里解析出实际播放那一路的 RESOLUTION / CODECS，供 VlcPlayer 兜底。
@@ -381,6 +430,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
         cancelPreload();
         mediaInfo = MediaInfo.EMPTY;
         sniffedAudioCodec = null;
+        servedFirstItem = false;
         sessions.clear();
         targets.clear();
         synchronized (cache) {
@@ -484,6 +534,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
         byte[] cached = getCache(target.url);
         if (cached != null) {
             sniffAudioCodec(cached);
+            servedFirstItem = true;
             return noCache(newFixedLengthResponse(Status.OK, MIME_TS, new ByteArrayInputStream(cached), cached.length));
         }
         // 这个分片正被预加载下载（proxy() 的 prefetchHead 或播放中的窗口预加载）：
@@ -491,6 +542,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
         cached = awaitInflight(target.url);
         if (cached != null) {
             sniffAudioCodec(cached);
+            servedFirstItem = true;
             log("item joined preload id=%s bytes=%d", tid, cached.length);
             return noCache(newFixedLengthResponse(Status.OK, MIME_TS, new ByteArrayInputStream(cached), cached.length));
         }
@@ -515,6 +567,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
         // 顺手把这次实际播放的分片也放进缓存
         putCache(target.url, plain);
         sniffAudioCodec(plain);
+        servedFirstItem = true;
         return noCache(newFixedLengthResponse(Status.OK, MIME_TS, new ByteArrayInputStream(plain), plain.length));
     }
 
@@ -788,8 +841,19 @@ public final class VlcHlsProxy extends NanoHTTPD {
         }
     }
 
+    /**
+     * 分片下载单独放宽读超时。
+     *
+     * <p>4K 类源的境外节点实测只有 20-38KB/s，一个 700KB 分片要 20-35 秒，用 20 秒的
+     * 默认读超时必然失败（日志里就是 SocketTimeoutException，随后 VLC 报
+     * "Failed to create demuxer"）。列表本身仍然用 20 秒，慢的列表没有等待价值。
+     */
     private okhttp3.Response fetchBytes(String url, Map<String, String> headers) throws IOException {
-        return fetch(url, headers);
+        Request.Builder b = new Request.Builder().url(url);
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (!TextUtils.isEmpty(e.getKey()) && !TextUtils.isEmpty(e.getValue())) b.header(e.getKey(), e.getValue());
+        }
+        return execute(itemClient, b.build());
     }
 
     private okhttp3.Response fetch(String url, Map<String, String> headers) throws IOException {
@@ -797,7 +861,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
         for (Map.Entry<String, String> e : headers.entrySet()) {
             if (!TextUtils.isEmpty(e.getKey()) && !TextUtils.isEmpty(e.getValue())) b.header(e.getKey(), e.getValue());
         }
-        return client.newCall(b.build()).execute();
+        return execute(client, b.build());
     }
 
     private String keyUrlOf(Session s) {

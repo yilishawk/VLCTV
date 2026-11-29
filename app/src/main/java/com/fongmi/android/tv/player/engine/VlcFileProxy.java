@@ -49,6 +49,8 @@ public final class VlcFileProxy extends NanoHTTPD {
     private static final long MIN_CACHE_FILE_BYTES = 1;
 
     private final OkHttpClient client;
+    /** 在途 HTTP 调用，停播时全部取消（同 VlcHlsProxy.cancelRequests）。 */
+    private final java.util.Set<okhttp3.Call> activeCalls = ConcurrentHashMap.newKeySet();
     private final Map<Integer, FileSession> sessions = new ConcurrentHashMap<>();
     private final AtomicInteger nextSession = new AtomicInteger();
     private volatile boolean started;
@@ -140,6 +142,22 @@ public final class VlcFileProxy extends NanoHTTPD {
     /** 切源/停止作废在途预加载。 */
     public void cancelPreload() {
         preloadGeneration.incrementAndGet();
+    }
+
+    /**
+     * 取消所有在途 HTTP 请求：停播时调用，让 libvlc 的 stop() 不必等慢速 Range 读超时，
+     * 否则主线程会跟着卡到系统判 ANR。
+     */
+    public void cancelRequests() {
+        int count = activeCalls.size();
+        for (okhttp3.Call call : activeCalls) {
+            try {
+                call.cancel();
+            } catch (Throwable ignored) {
+            }
+        }
+        activeCalls.clear();
+        if (count > 0) log("cancelRequests n=%d", count);
     }
 
     /** 返回从 positionMs 往后连续缓存到的时间终点（毫秒），无会话返回 -1。 */
@@ -370,7 +388,13 @@ public final class VlcFileProxy extends NanoHTTPD {
             if (!TextUtils.isEmpty(e.getKey()) && !TextUtils.isEmpty(e.getValue())) b.header(e.getKey(), e.getValue());
         }
         if (!TextUtils.isEmpty(range)) b.header("Range", range);
-        return client.newCall(b.method(method, null).build()).execute();
+        okhttp3.Call call = client.newCall(b.method(method, null).build());
+        activeCalls.add(call);
+        try {
+            return call.execute();
+        } finally {
+            activeCalls.remove(call);
+        }
     }
 
     private static long headerLong(okhttp3.Response response, String name, long def) {
