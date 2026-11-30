@@ -90,6 +90,15 @@ public final class VlcHlsProxy extends NanoHTTPD {
     private final AtomicLong cacheBytes = new AtomicLong();
     private final java.util.Set<String> inFlight = ConcurrentHashMap.newKeySet();
     private volatile ExecutorService preloadExecutor;
+    /**
+     * 预加载线程池与缓存各自用独立锁，不跟 proxy() 的对象锁共用。
+     *
+     * <p>proxy() 是 synchronized 且里面有网络请求（列表 / 子列表 / key），慢源实测能持锁
+     * 10~25 秒。主线程的 TimeChanged 会走 preloadAround → ensurePreloadExecutor，
+     * 一旦共用同一把锁，主线程就跟着等十几秒，直接 ANR。
+     */
+    private final Object executorLock = new Object();
+    private final Object cacheLock = new Object();
     private final AtomicInteger preloadGeneration = new AtomicInteger();
     private volatile long lastPreloadAtMs;
 
@@ -277,12 +286,16 @@ public final class VlcHlsProxy extends NanoHTTPD {
         }
     }
 
-    private synchronized ExecutorService ensurePreloadExecutor() {
-        if (preloadExecutor == null || preloadExecutor.isShutdown()) {
-            int threads = PreloadSetting.getPreloadThreads(PlayerSetting.VLC);
-            preloadExecutor = Executors.newFixedThreadPool(Math.max(1, Math.min(4, threads)));
+    private ExecutorService ensurePreloadExecutor() {
+        ExecutorService executor = preloadExecutor;
+        if (executor != null && !executor.isShutdown()) return executor;
+        synchronized (executorLock) {
+            if (preloadExecutor == null || preloadExecutor.isShutdown()) {
+                int threads = PreloadSetting.getPreloadThreads(PlayerSetting.VLC);
+                preloadExecutor = Executors.newFixedThreadPool(Math.max(1, Math.min(4, threads)));
+            }
+            return preloadExecutor;
         }
-        return preloadExecutor;
     }
 
     private byte[] loadAndDecrypt(Target t, Session s) throws IOException {
@@ -299,17 +312,22 @@ public final class VlcHlsProxy extends NanoHTTPD {
         }
     }
 
-    private synchronized void putCache(String key, byte[] data) {
+    private void putCache(String key, byte[] data) {
         if (data == null || data.length == 0) return;
+        // 读设置放在锁外：SharedPreferences 可能落盘，别拖住持有 cache 锁的线程
         long limit = Math.min(MAX_CACHE_BYTES, PreloadSetting.getPreloadSizeBytes(PlayerSetting.VLC));
         if (data.length > limit) return;
-        byte[] old = cache.put(key, data);
-        if (old != null) cacheBytes.addAndGet(-old.length);
-        cacheBytes.addAndGet(data.length);
-        while (cacheBytes.get() > limit && !cache.isEmpty()) {
-            String eldest = cache.keySet().iterator().next();
-            byte[] removed = cache.remove(eldest);
-            if (removed != null) cacheBytes.addAndGet(-removed.length);
+        // cache 是 access-order 的 LinkedHashMap，不是并发容器：所有访问统一用 cache 这把锁，
+        // 不再借用 proxy() 的对象锁（那把锁会被网络请求持有十几秒）。
+        synchronized (cache) {
+            byte[] old = cache.put(key, data);
+            if (old != null) cacheBytes.addAndGet(-old.length);
+            cacheBytes.addAndGet(data.length);
+            while (cacheBytes.get() > limit && !cache.isEmpty()) {
+                String eldest = cache.keySet().iterator().next();
+                byte[] removed = cache.remove(eldest);
+                if (removed != null) cacheBytes.addAndGet(-removed.length);
+            }
         }
     }
 
@@ -356,8 +374,21 @@ public final class VlcHlsProxy extends NanoHTTPD {
             ensureStarted();
             fetched = fetchText(url, safeHeaders);
         } catch (Throwable e) {
-            log("probe failed, fallback to origin: %s", err(e));
-            return null;
+            // 被 stop() 的 cancelRequests 取消（用户快速切源时很常见）不能直接降级：
+            // 降级后 VLC 直连上游，那条 TLS 读我们自己取消不了，下一次 stop 会卡在
+            // input_Close 上十几秒，主线程直接 ANR。重试一次拿回代理。
+            if (isCanceled(e)) {
+                log("probe canceled, retry once url=%s", shortUrl(url));
+                try {
+                    fetched = fetchText(url, safeHeaders);
+                } catch (Throwable again) {
+                    log("probe retry failed, fallback to origin: %s", err(again));
+                    return null;
+                }
+            } else {
+                log("probe failed, fallback to origin: %s", err(e));
+                return null;
+            }
         }
         // 原始 URL 的文本：master 的 #EXT-X-MEDIA（音轨组）只在这一层能读到，
         // 下面探测子流会把 fetched 覆盖掉，所以先留一份。
@@ -378,8 +409,18 @@ public final class VlcHlsProxy extends NanoHTTPD {
             try {
                 fetched = fetchText(variant.url, safeHeaders);
             } catch (Throwable e) {
-                log("fetch variant failed, fallback: %s", err(e));
-                return null;
+                if (isCanceled(e)) {
+                    log("fetch variant canceled, retry once url=%s", shortUrl(variant.url));
+                    try {
+                        fetched = fetchText(variant.url, safeHeaders);
+                    } catch (Throwable again) {
+                        log("fetch variant retry failed, fallback: %s", err(again));
+                        return null;
+                    }
+                } else {
+                    log("fetch variant failed, fallback: %s", err(e));
+                    return null;
+                }
             }
             kind = probe(fetched.text, fetched.finalUrl);
             log("master depth=%d variant=%s kind=%s", depth + 1, shortUrl(variant.url), kind);
@@ -957,6 +998,17 @@ public final class VlcHlsProxy extends NanoHTTPD {
             if (!TextUtils.isEmpty(e.getKey()) && !TextUtils.isEmpty(e.getValue())) b.header(e.getKey(), e.getValue());
         }
         return execute(client, b.build());
+    }
+
+    /** okhttp 的 call.cancel() 会抛 IOException("Canceled")，也可能包一层 InterruptedIOException。 */
+    private static boolean isCanceled(Throwable error) {
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            if (t instanceof java.io.InterruptedIOException) return true;
+            String message = t.getMessage();
+            if (message != null && message.contains("Canceled")) return true;
+            if (t.getCause() == t) break;
+        }
+        return false;
     }
 
     private String keyUrlOf(Session s) {
