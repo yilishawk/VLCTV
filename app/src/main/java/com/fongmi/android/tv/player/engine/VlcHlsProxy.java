@@ -194,13 +194,38 @@ public final class VlcHlsProxy extends NanoHTTPD {
 
     /** 统一的调用入口：登记在途 Call，停播时才能一次性取消。 */
     private okhttp3.Response execute(OkHttpClient httpClient, okhttp3.Request request) throws IOException {
-        okhttp3.Call call = httpClient.newCall(request);
+        final okhttp3.Call call = httpClient.newCall(request);
         activeCalls.add(call);
+        okhttp3.Response response;
         try {
-            return call.execute();
-        } finally {
+            response = call.execute();
+        } catch (IOException | RuntimeException e) {
             activeCalls.remove(call);
+            throw e;
         }
+        final okhttp3.ResponseBody body = response.body();
+        if (body == null) {
+            activeCalls.remove(call);
+            return response;
+        }
+        // execute() 只等到响应头，body 还要继续读（慢源单分片能读满 45 秒超时）。
+        // Call 必须留到 body 关闭为止，否则 cancelRequests() 取消不到正在读的这一条，
+        // vlc.stop() 就会无限等 input 线程退出 —— 实测 ANR：
+        //   NanoHttpd Request Processor -> Http2Stream.waitForIo -> serveItem
+        //   主线程 nativeStop -> input_Close -> vlc_join
+        okhttp3.ResponseBody guarded = new okhttp3.ResponseBody() {
+            @Override public okhttp3.MediaType contentType() { return body.contentType(); }
+
+            @Override public long contentLength() { return body.contentLength(); }
+
+            @Override public okio.BufferedSource source() { return body.source(); }
+
+            @Override public void close() {
+                activeCalls.remove(call);
+                body.close();
+            }
+        };
+        return response.newBuilder().body(guarded).build();
     }
 
     /**
