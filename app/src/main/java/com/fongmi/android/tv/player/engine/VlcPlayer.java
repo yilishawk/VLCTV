@@ -321,6 +321,25 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
     /** 本次 open 的起点，只用于启动耗时日志（黑屏多久能被日志解释）。 */
     private long openRequestedAt;
 
+    /**
+     * libvlc 的 stop() 是同步阻塞的：input_Close 会 join input/demux 线程，而这些线程
+     * 慢源上正卡在代理读或原生 TLS 读里，主线程直接调用就是 5 秒 ANR（12:35 实测
+     * "Waited 5003ms for MotionEvent(action=DOWN)"，栈是 stopInternal → vlc.stop →
+     * input_Close → vlc_join）。
+     *
+     * <p>所以所有 stop 都排到这条单线程队列：既离开主线程，又保证 native 调用彼此串行，
+     * setMedia/play 一定在 stop 之后执行，不会出现两路 vout 抢 Surface 的残帧。
+     */
+    private final java.util.concurrent.ExecutorService nativeOps =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread thread = new Thread(r, "vlc-native-ops");
+                thread.setDaemon(true);
+                return thread;
+            });
+
+    private final android.os.Handler mainHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+
     private void openCurrent() {
         if (mediaItem == null) return;
         String url = mediaItem.localConfiguration == null ? null : mediaItem.localConfiguration.uri.toString();
@@ -378,29 +397,40 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
 
     private void openUrl(String url) {
         if (mediaItem == null) return; // stop() 已清空 mediaItem：后台解析迟到的回调，丢弃
-        vlc.stop();
-        // Switching source destroys the old Vout. Detach the views so the new Vout
-        // can bind its own Surface; otherwise areViewsAttached() stays true and
-        // attachOutput() is skipped, leaving the previous source's last frame on screen.
-        clearOutput();
-        // 不要在这里 clear()：加密流的 session 是后台 proxy() 刚建的，
-        // 清掉它会导致 VLC 访问 /vlc/index.m3u8 时 expired。proxy() 内已有 TTL prune。
-        releaseMedia();
-        Media media = new Media(libVLC, Uri.parse(url));
-        if (decode == PlayerEngine.SOFT) media.setHWDecoderEnabled(false, false);
-        if (repeatOne) media.addOption(":input-repeat=65535");
-        prepared = false;
-        loading = true;
-        playbackState = Player.STATE_BUFFERING;
-        playerError = null;
-        vlc.setMedia(media);
-        media.release();
-        attachOutput();
-        if (playWhenReady) vlc.play();
-        invalidateState();
-        openedAt = System.currentTimeMillis();
-        firstLayoutLogged = false;
-        Log.d(TAG, "openUrl play sinceRequest=" + (openedAt - openRequestedAt) + "ms");
+        final int generation = openGeneration;
+        // stop 在后台队列里做，回来再换源：顺序仍是 stop → clearOutput → setMedia → attach → play，
+        // 只是主线程不再陪着 libvlc 等它自己 join。
+        nativeOps.execute(() -> {
+            try {
+                vlc.stop();
+            } catch (Throwable ignored) {
+            }
+            mainHandler.post(() -> {
+                if (generation != openGeneration || mediaItem == null) return;
+                // Switching source destroys the old Vout. Detach the views so the new Vout
+                // can bind its own Surface; otherwise areViewsAttached() stays true and
+                // attachOutput() is skipped, leaving the previous source's last frame on screen.
+                clearOutput();
+                // 不要在这里 clear()：加密流的 session 是后台 proxy() 刚建的，
+                // 清掉它会导致 VLC 访问 /vlc/index.m3u8 时 expired。proxy() 内已有 TTL prune。
+                releaseMedia();
+                Media media = new Media(libVLC, Uri.parse(url));
+                if (decode == PlayerEngine.SOFT) media.setHWDecoderEnabled(false, false);
+                if (repeatOne) media.addOption(":input-repeat=65535");
+                prepared = false;
+                loading = true;
+                playbackState = Player.STATE_BUFFERING;
+                playerError = null;
+                vlc.setMedia(media);
+                media.release();
+                attachOutput();
+                if (playWhenReady) vlc.play();
+                invalidateState();
+                openedAt = System.currentTimeMillis();
+                firstLayoutLogged = false;
+                Log.d(TAG, "openUrl play sinceRequest=" + (openedAt - openRequestedAt) + "ms");
+            });
+        });
     }
 
     /** 本次 open 真正交给 libvlc 的时刻，用来量"到首帧"这一段。 */
@@ -938,25 +968,34 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         hlsProxy.release();
         fileProxy.release();
         vlc.setEventListener(null);
-        vlc.release();
-        libVLC.release();
+        // stop 现在是异步的：必须排在同一条队列后面释放，否则后台的 vlc.stop() 会打到
+        // 已经 release 的 MediaPlayer 上（use-after-free）。队列是单线程，顺序天然成立。
+        try {
+            nativeOps.execute(() -> {
+                try {
+                    vlc.release();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    libVLC.release();
+                } catch (Throwable ignored) {
+                }
+                nativeOps.shutdown();
+            });
+        } catch (Throwable ignored) {
+        }
         return Futures.immediateVoidFuture();
     }
 
     private void stopInternal() {
         // 先把代理里正在卡住的 HTTP 请求取消掉：libvlc 的 stop() 要等 access/demux 线程退出，
-        // 而它们正阻塞在代理的读上（慢源 45 秒读超时）。不取消的话主线程会跟着卡十几秒，
-        // 系统直接判 ANR（18:12 实测 input dispatching timed out）。取消后 stop 立刻返回。
+        // 而它们正阻塞在代理的读上（慢源 45 秒读超时）。取消后 stop 才有可能立刻返回。
         try {
             hlsProxy.cancelRequests();
             fileProxy.cancelRequests();
         } catch (Throwable ignored) {
         }
-        try {
-            vlc.stop();
-        } catch (Throwable ignored) {
-        }
-        releaseMedia();
+        // 状态先落，UI 立刻有反应；native stop 排到后台队列，主线程不再被 input_Close 钉住。
         prepared = false;
         loading = false;
         playbackState = Player.STATE_IDLE;
@@ -964,6 +1003,16 @@ class VlcPlayer extends SimpleBasePlayer implements MediaPlayer.EventListener, I
         trackCatalog = new VlcTrackCatalog();
         videoSize = VideoSize.UNKNOWN;
         invalidateState();
+        nativeOps.execute(() -> {
+            try {
+                vlc.stop();
+            } catch (Throwable ignored) {
+            }
+            try {
+                releaseMedia();
+            } catch (Throwable ignored) {
+            }
+        });
     }
 
     @Override
