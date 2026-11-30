@@ -2,8 +2,11 @@ package com.fongmi.android.tv.player.engine;
 
 import android.text.TextUtils;
 
+import androidx.media3.exoplayer.hls.playlist.HlsAdsParser;
+
 import com.fongmi.android.tv.setting.PlayerSetting;
 import com.fongmi.android.tv.setting.PreloadSetting;
+import com.fongmi.android.tv.setting.Setting;
 import com.fongmi.android.tv.utils.BundledCaTrust;
 import com.github.catvod.crawler.SpiderDebug;
 
@@ -592,8 +595,44 @@ public final class VlcHlsProxy extends NanoHTTPD {
         return null;
     }
 
+    /**
+     * 智能去广：点播列表里剔除广告分片。
+     *
+     * <p>算法本身在 media3 fork 的 {@link HlsAdsParser} 里，与 EXO / IJK 共用同一份实现：
+     * 只处理带 {@code #EXT-X-ENDLIST} 的点播列表，靠分片路径分组或 {@code #EXT-X-DISCONTINUITY}
+     * 分块，把明显偏离主群的块判为广告；判不出来就原样返回，不会误删。
+     *
+     * <p>必须在 rewrite() 之前做：分片时间轴（{@code s.segments}）与预加载窗口都按过滤后的
+     * 列表重新累计，放到后面做会让 seek 和预加载整体偏移。
+     */
+    private String applyAdblock(String text, int sessionId) {
+        if (!Setting.isAdblock()) return text;
+        // 直播 / 没有 ENDLIST 的列表：算法本身会跳过，这里先挡掉省一次解析
+        if (!text.toUpperCase(Locale.US).contains("#EXT-X-ENDLIST")) return text;
+        try {
+            String filtered = HlsAdsParser.process(text);
+            if (TextUtils.equals(filtered, text)) return text;
+            log("adblock filtered session=%d segments=%d->%d bytes=%d->%d",
+                    sessionId, countSegments(text), countSegments(filtered), text.length(), filtered.length());
+            return filtered;
+        } catch (Throwable e) {
+            log("adblock ignored session=%d err=%s", sessionId, err(e));
+            return text;
+        }
+    }
+
+    private static int countSegments(String text) {
+        int count = 0;
+        for (String line : text.split("\n")) {
+            String trimmed = line.trim();
+            if (!trimmed.isEmpty() && !trimmed.startsWith("#")) count++;
+        }
+        return count;
+    }
+
     /** 重写 m3u8：删掉 KEY 行，ts URI 改成本地明文 item URL，并记录每个分片的 key/IV。 */
     private RewriteResult rewrite(String playlistUrl, String text, int sessionId, Session s) {
+        text = applyAdblock(text, sessionId);
         String[] lines = text.split("\n", -1);
         StringBuilder out = new StringBuilder(text.length() + 512);
         long mediaSequence = 0;
