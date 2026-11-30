@@ -735,6 +735,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
         long mediaSequence = 0;
         int segmentIndex = 0;
         int segments = 0;
+        int discontinuity = 0;
         double pendingDuration = 0;   // 最近一个 #EXTINF 的时长（秒）
         long elapsedMs = 0;           // 从 playlist 起始累计的时间
         List<Segment> parsed = new ArrayList<>();
@@ -752,6 +753,11 @@ public final class VlcHlsProxy extends NanoHTTPD {
                 // 明文输出：整行剔除，VLC 不再尝试 native 解密
             } else if (upper.startsWith("#EXT-X-MAP:") || upper.startsWith("#EXT-X-BYTERANGE:")) {
                 return null; // fMP4 / byte range 不在本代理支持范围
+            } else if (upper.startsWith("#EXT-X-DISCONTINUITY")) {
+                // 丢弃：分片已按顺序重写成代理内的明文 URL，实测跨标记的 PTS 是连续的（差一帧），
+                // 保留只会让 VLC 每遇到一个就 "Ending demuxer stream" 重启一次 demux——
+                // 源里常每 5 个分片（20s）就有一个，表现为播放中周期性卡顿。
+                discontinuity++;
             } else if (!line.isEmpty() && !line.startsWith("#")) {
                 String targetUrl = resolve(playlistUrl, line);
                 String tid = String.valueOf(nextTarget.incrementAndGet());
@@ -771,6 +777,9 @@ public final class VlcHlsProxy extends NanoHTTPD {
                 out.append(raw);
             }
             if (i < lines.length - 1) out.append('\n');
+        }
+        if (discontinuity > 0) {
+            log("playlist session=%d dropped %d EXT-X-DISCONTINUITY (pts is continuous)", sessionId, discontinuity);
         }
         // 保存分片时间轴，供 preloadAround 按播放进度挑未看的分片
         s.segments = parsed;
