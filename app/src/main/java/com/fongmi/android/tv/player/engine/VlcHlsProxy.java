@@ -60,6 +60,13 @@ public final class VlcHlsProxy extends NanoHTTPD {
     private static final int MAX_PRELOAD_PER_TICK = 40;             // 单次 tick 最多提交，防止雪崩
     /** proxy() 预改写的那份列表只交给 VLC 的第一次请求；超过这个时间就当作过期重新 fetch。 */
     private static final long SEED_TTL_MS = 5000;
+    /**
+     * 单段被删分片超过这个长度就放弃过滤。
+     *
+     * <p>去广算法是启发式的，一旦把正片误判成广告，删掉的是一整段连续分片，用户会直接丢内容；
+     * 漏删广告只是多看几十秒。沿用上游同一取舍：宁可漏删，不可误删。
+     */
+    private static final long MAX_REMOVED_BLOCK_MS = 120_000;
 
     /** CODECS 的值内部含逗号（"avc1.64001f,mp4a.40.2"），不能用按逗号切分的通用 attr()。 */
     private static final java.util.regex.Pattern HLS_CODECS =
@@ -612,8 +619,13 @@ public final class VlcHlsProxy extends NanoHTTPD {
         try {
             String filtered = HlsAdsParser.process(text);
             if (TextUtils.equals(filtered, text)) return text;
-            log("adblock filtered session=%d segments=%d->%d bytes=%d->%d",
-                    sessionId, countSegments(text), countSegments(filtered), text.length(), filtered.length());
+            long removed = maxRemovedBlockMs(text, filtered);
+            if (removed > MAX_REMOVED_BLOCK_MS) {
+                log("adblock skipped session=%d reason=block-too-long removed=%dms", sessionId, removed);
+                return text;
+            }
+            log("adblock filtered session=%d segments=%d->%d removedBlock=%dms bytes=%d->%d",
+                    sessionId, countSegments(text), countSegments(filtered), removed, text.length(), filtered.length());
             return filtered;
         } catch (Throwable e) {
             log("adblock ignored session=%d err=%s", sessionId, err(e));
@@ -628,6 +640,50 @@ public final class VlcHlsProxy extends NanoHTTPD {
             if (!trimmed.isEmpty() && !trimmed.startsWith("#")) count++;
         }
         return count;
+    }
+
+    /**
+     * 过滤前后按 URI 顺序做子序列对齐，算出被删掉的连续分片最长有多少毫秒。
+     *
+     * <p>只用于长度闸门：判出来的块太长就整份放弃过滤。分片 URI 在两个列表里原样保留
+     * （{@link HlsAdsParser} 只删行不改 URI），所以顺序匹配是可靠的。
+     */
+    private static long maxRemovedBlockMs(String original, String filtered) {
+        List<String> sourceUris = new ArrayList<>();
+        List<Long> sourceDurations = new ArrayList<>();
+        List<String> keptUris = new ArrayList<>();
+        List<Long> keptDurations = new ArrayList<>();
+        collectSegments(original, sourceUris, sourceDurations);
+        collectSegments(filtered, keptUris, keptDurations);
+        if (keptUris.isEmpty() || keptUris.size() >= sourceUris.size()) return 0;
+        long max = 0;
+        long current = 0;
+        int cursor = 0;
+        for (int i = 0; i < sourceUris.size(); i++) {
+            boolean kept = cursor < keptUris.size() && keptUris.get(cursor).equals(sourceUris.get(i));
+            if (kept) {
+                cursor++;
+                max = Math.max(max, current);
+                current = 0;
+            } else {
+                current += sourceDurations.get(i);
+            }
+        }
+        return Math.max(max, current);
+    }
+
+    private static void collectSegments(String text, List<String> uris, List<Long> durations) {
+        long pendingMs = 0;
+        for (String raw : text.split("\n")) {
+            String line = raw.trim();
+            if (line.startsWith("#EXTINF:")) {
+                pendingMs = (long) (parseExtInf(line) * 1000);
+            } else if (!line.isEmpty() && !line.startsWith("#")) {
+                uris.add(line);
+                durations.add(pendingMs);
+                pendingMs = 0;
+            }
+        }
     }
 
     /** 重写 m3u8：删掉 KEY 行，ts URI 改成本地明文 item URL，并记录每个分片的 key/IV。 */
