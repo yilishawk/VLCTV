@@ -56,6 +56,16 @@ public final class VlcHlsProxy extends NanoHTTPD {
     private static final long SESSION_TTL_MS = TimeUnit.MINUTES.toMillis(30);
 
     private static final long MAX_CACHE_BYTES = 128L * 1024 * 1024; // 内存缓存硬上限，防止 OOM
+    /** 普通分片等预取的时间：拿不到就自己下，别为了省一次请求把播放卡住。 */
+    private static final long AWAIT_INFLIGHT_MS = 2000;
+    /**
+     * 首帧那个分片等预取的时间。
+     *
+     * <p>prefetch head 在 VLC 来要之前的几十毫秒就开始了同一个分片的下载，2 秒放弃等于
+     * 两份请求抢同一条带宽。实测一个 4.5MB 分片要 11 秒，所以这里给足时间。
+     */
+    private static final long AWAIT_FIRST_ITEM_MS = 15000;
+    private static final int TS_PACKET_BYTES = 188;
     private static final long PRELOAD_WINDOW_MS = 5 * 60 * 1000L;   // 只预加载未来 5 分钟内的分片
     private static final int MAX_PRELOAD_PER_TICK = 40;             // 单次 tick 最多提交，防止雪崩
     /** proxy() 预改写的那份列表只交给 VLC 的第一次请求；超过这个时间就当作过期重新 fetch。 */
@@ -615,7 +625,7 @@ public final class VlcHlsProxy extends NanoHTTPD {
         }
         // 这个分片正被预加载下载（proxy() 的 prefetchHead 或播放中的窗口预加载）：
         // 等它落地后直接吐缓存，不要为了同一个 URL 再开一次请求去抢带宽。
-        cached = awaitInflight(target.url);
+        cached = awaitInflight(target.url, servedFirstItem ? AWAIT_INFLIGHT_MS : AWAIT_FIRST_ITEM_MS);
         if (cached != null) {
             sniffAudioCodec(cached);
             servedFirstItem = true;
@@ -640,6 +650,9 @@ public final class VlcHlsProxy extends NanoHTTPD {
                 plain = body; // 长度不是 16 倍数等异常：原样吐出，不让单分片异常打断整条流
             }
         }
+        // 有些源在分片前面塞一段伪装头，VLC 会先 "lost synchro" 再 resync，
+        // 每次重同步都带出 discontinuity，表现为播放中周期性重新缓冲。剥掉它。
+        plain = stripTransportStreamPrefix(plain, tid);
         // 顺手把这次实际播放的分片也放进缓存
         putCache(target.url, plain);
         sniffAudioCodec(plain);
@@ -651,9 +664,9 @@ public final class VlcHlsProxy extends NanoHTTPD {
      * 等一个正在预加载的分片落地（最多 2 秒）。拿到就返回明文，拿不到返回 null，
      * 由调用方自己去下载 —— 预加载失败或太慢都不会把播放卡死。
      */
-    private byte[] awaitInflight(String url) {
+    private byte[] awaitInflight(String url, long timeoutMs) {
         if (!inFlight.contains(url)) return null;
-        long deadline = System.currentTimeMillis() + 2000;
+        long deadline = System.currentTimeMillis() + timeoutMs;
         while (System.currentTimeMillis() < deadline) {
             byte[] cached = getCache(url);
             if (cached != null) return cached;
@@ -666,6 +679,49 @@ public final class VlcHlsProxy extends NanoHTTPD {
             }
         }
         return null;
+    }
+
+    /**
+     * 剥掉 TS 分片前面的伪装头，返回从第一个 188 字节对齐的 TS 包开始的数据。
+     *
+     * <p>实测这个源的首分片前面有 188 字节垃圾（正好一个 TS 包长度），VLC 日志：
+     * {@code lost synchro at 0 / skipping 188 bytes of garbage at 0 / resynced at 188}。
+     * 部分源还会用 PNG/BMP/JPEG 头伪装，通用扫描一样能命中。
+     *
+     * <p>⛔ 只在确实找到连续 5 个 188 对齐的 {@code 0x47} 时才剥；本来就从 TS 包开始、
+     * 或找不到对齐点的，原样返回，不制造新故障面。
+     */
+    private byte[] stripTransportStreamPrefix(byte[] data, String tid) {
+        int offset = findTransportStreamOffset(data, data.length);
+        if (offset <= 0) return data;
+        log("ts prefix stripped id=%s offset=%d bytes=%d->%d", tid, offset, data.length, data.length - offset);
+        return java.util.Arrays.copyOfRange(data, offset, data.length);
+    }
+
+    /** 返回第一个「188 字节对齐的 MPEG-TS 起始偏移」，-1 表示本来就没壳或找不到。 */
+    private static int findTransportStreamOffset(byte[] data, int length) {
+        if (data == null || length < TS_PACKET_BYTES * 5) return -1;
+        if (startsAtTransportStreamPacket(data, length)) return -1;
+        for (int offset = 1; offset + TS_PACKET_BYTES * 4 < length; offset++) {
+            if (data[offset] != 0x47) continue;
+            boolean aligned = true;
+            for (int k = 1; k <= 4; k++) {
+                if (data[offset + TS_PACKET_BYTES * k] != 0x47) {
+                    aligned = false;
+                    break;
+                }
+            }
+            if (aligned) return offset;
+        }
+        return -1;
+    }
+
+    private static boolean startsAtTransportStreamPacket(byte[] data, int length) {
+        if (length < TS_PACKET_BYTES * 5) return false;
+        for (int k = 0; k <= 4; k++) {
+            if (data[TS_PACKET_BYTES * k] != 0x47) return false;
+        }
+        return true;
     }
 
     /**
